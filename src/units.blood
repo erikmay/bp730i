@@ -1,0 +1,38 @@
+/// Unit conversions between millimetres and 300 dpi printer dots, plus JavaScript-compatible rounding.
+namespace bp730i
+
+/// Print head resolution in dots per inch.
+pub const DPI: u64 = 300
+
+/// Dots per millimetre at 300 dpi (`300 / 25.4`).
+pub const DOTS_PER_MM: f64 = 300.0 / 25.4
+
+/// Print head width: 105.7 mm (driver data file Model.d [Godex_RT730i] Stock.Printable.X).
+/// Equals `floor(105.7 * DOTS_PER_MM) = 1248`.
+pub const MAX_PRINT_WIDTH_DOTS: u64 = 1248
+
+/// Rounds `x` to the nearest integer with ECMA-262 `Math.round` semantics: ties go towards
+/// `+infinity`, `-0.5 <= x < 0` rounds to `-0.0`, and NaN/infinities/zeros pass through unchanged.
+pub fn js_round(x: f64) -> f64 {
+    if !x.is_finite() || x == 0.0 {
+        return x
+    }
+    if x < 0.0 && x >= -0.5 {
+        return -0.0
+    }
+    if x > 0.0 && x < 0.5 {
+        return 0.0
+    }
+    let f = x.floor()
+    if x - f >= 0.5 { f + 1.0 } else { f }
+}
+
+/// Converts millimetres to whole 300 dpi dots using `Math.round` semantics.
+pub fn mm_to_dots(mm: f64) -> i64 {
+    js_round(mm * DOTS_PER_MM).to_i64()
+}
+
+/// Converts 300 dpi dots to millimetres.
+pub fn dots_to_mm(dots: f64) -> f64 {
+    dots / DOTS_PER_MM
+}

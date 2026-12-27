@@ -1,0 +1,67 @@
+/// PNG previews of the actual printer dots.
+namespace bp730i
+
+priv fn png_chunk(mut out: std.bytes.Bytes, name: [u8; 4], payload: [u8]) {
+    out.push_u32_be(payload.len().to_u32())
+    let start = out.len()
+    out.push_bytes(name)
+    out.push_bytes(payload)
+    let crc = std.hash.crc32(out.view_of()[start..])
+    out.push_u32_be(crc)
+}
+
+// pngjs chooses the first filter with the smallest sum of absolute
+// differences. Score the signed differences before reducing them to bytes.
+priv fn filter_preview(gray: GrayImage) -> Vec<u8> {
+    let width = gray.width
+    let rows = std.bytes.Bytes.with_capacity((width + 1) * gray.height)
+    let trial: Vec<u8> = Vec.filled(width, 0)
+    let best: Vec<u8> = Vec.filled(width, 0)
+    for y in 0..gray.height {
+        let start = y * width
+        let min_score = std.u64.MAX
+        let selected: u8 = 0
+        for filter in 0u8..5 {
+            let score: u64 = 0
+            for x in 0..width {
+                let i = start + x
+                let left = if x > 0 { gray.data[i - 1] } else { 0 }
+                let up = if y > 0 { gray.data[i - width] } else { 0 }
+                let diag = if x > 0 && y > 0 { gray.data[i - width - 1] } else { 0 }
+                let predicted = png_predict(filter, left, up, diag)
+                let delta = gray.data[i].to_i32() - predicted.to_i32()
+                score += delta.abs().to_u64()
+                trial[x] = delta.to_u8()
+            }
+            if score < min_score {
+                min_score = score
+                selected = filter
+                std.mem.swap(mut trial, mut best)
+                if score == 0 { break }
+            }
+        }
+        rows.push_byte(selected)
+        rows.push_bytes(best)
+    }
+    rows.into_vec()
+}
+
+/// Encode the label as an 8-bit grayscale PNG with no alpha channel.
+pub fn bitmap_to_png(bmp: Bitmap) -> Vec<u8> fails { RenderError } {
+    if bmp.width == 0 || bmp.height == 0 || bmp.width > 0x7fff_ffff || bmp.height > 0x7fff_ffff
+        || bmp.bytes_per_row < (bmp.width + 7) / 8 || bmp.bytes_per_row > bmp.data.len() / bmp.height {
+        fail RenderError { message: "Invalid bitmap dimensions." }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let header = std.bytes.Bytes.new()
+    header.push_u32_be(bmp.width.to_u32())
+    header.push_u32_be(bmp.height.to_u32())
+    header.push_bytes(b"\x08\0\0\0\0")
+    png_chunk(mut out, b"IHDR", header)
+    let rows = filter_preview(bitmap_to_gray(bmp))
+    let compressed = std.compress.deflate.deflate_zlib_level(rows, 9)
+    png_chunk(mut out, b"IDAT", compressed)
+    png_chunk(mut out, b"IEND", b"")
+    out.into_vec()
+}

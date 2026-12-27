@@ -1,0 +1,91 @@
+/// Writes a synthetic two-page test label. Run it with
+/// `blood run bp730i.sample_pdf.main -- [samples/sample-100x150.pdf]`.
+namespace bp730i.sample_pdf
+
+/// Where `main` and the hardware check keep the test label.
+pub const SAMPLE_PATH: str = "samples/sample-100x150.pdf"
+
+/// Page size in PDF points: 100 x 150 mm.
+priv fn sample_width() -> f64 { 100.0 / 25.4 * 72.0 }
+priv fn sample_height() -> f64 { 150.0 / 25.4 * 72.0 }
+
+priv fn compact(x: f64) -> str {
+    let s = ""
+    s.push_f64_shortest_compact(x)
+    s
+}
+
+priv fn fixed(x: f64, decimals: u8) -> str {
+    let s = ""
+    s.push_f64(x, decimals)
+    s
+}
+
+/// Text, bars from 1 to 4 dots wide, gray steps, corner marks and a diagonal line.
+priv fn sample_page(number: u64) -> str {
+    let w = sample_width()
+    let h = sample_height()
+    let ops: Vec<str> = ["2 w", "10 10 ${compact(w - 20.0)} ${compact(h - 20.0)} re S"]
+    ops.push("BT /F1 28 Tf 24 ${compact(h - 60.0)} Td (BP730i TEST $number/2) Tj ET")
+    ops.push("BT /F1 10 Tf 24 ${compact(h - 80.0)} Td (Synthetic label - no real data) Tj ET")
+    let x = 24.0
+    for i in 0..40 {
+        let bar = (i % 4 + 1).to_f64() * (72.0 / 300.0)
+        ops.push("${fixed(x, 3)} ${compact(h - 180.0)} ${fixed(bar, 3)} 80 re f")
+        x += bar * 2.0 + 0.5
+    }
+    for i in 0..10 {
+        ops.push("${compact(i.to_f64() / 9.0)} g ${24 + i * 23} ${compact(h - 260.0)} 23 50 re f")
+    }
+    ops.push("0 g")
+    for corner in [(0.0f64, 0.0f64), (w - 12.0, 0.0), (0.0, h - 12.0), (w - 12.0, h - 12.0)] {
+        ops.push("${compact(corner.0)} ${compact(corner.1)} 12 12 re f")
+    }
+    let letter = if number == 1 { "A" } else { "B" }
+    ops.push("BT /F1 60 Tf 60 120 Td ($letter) Tj ET")
+    ops.push("40 ${compact(h / 2.0)} m ${compact(w - 40.0)} 60 l S")
+    std.text.join(ops, "\n")
+}
+
+/// The whole PDF file.
+pub fn render() -> str {
+    let media_box = "[0 0 ${fixed(sample_width(), 2)} ${fixed(sample_height(), 2)}]"
+    let objects: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [5 0 R 7 0 R] /Count 2 >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    for number in 1..=2 {
+        let content = sample_page(number)
+        objects.push("<< /Length ${content.len()} >>\nstream\n$content\nendstream")
+        objects.push("<< /Type /Page /Parent 2 0 R /MediaBox $media_box /Resources << /Font << /F1 3 0 R >> >> /Contents ${objects.len()} 0 R >>")
+    }
+    let pdf = "%PDF-1.4\n"
+    let xref = ""
+    let id: u64 = 0
+    for body in objects {
+        id += 1
+        let offset = "${pdf.len()}"
+        for _ in offset.len()..10 { xref.push("0") }
+        xref.push("$offset 00000 n \n")
+        pdf.push("$id 0 obj\n$body\nendobj\n")
+    }
+    let size = id + 1
+    let start = pdf.len()
+    pdf.push("xref\n0 $size\n0000000000 65535 f \n$xref")
+    pdf.push("trailer\n<< /Size $size /Root 1 0 R >>\nstartxref\n$start\n%%EOF\n")
+    pdf
+}
+
+/// Writes the sample to `path` and creates its folder.
+pub fn write(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = std.path.parent(path) ?? ""
+    if !folder.is_empty() { std.sys.Fs.make_dir_all(folder)? }
+    std.sys.write_text(path, render())?
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let path = std.sys.Env.arg(0) ?? SAMPLE_PATH
+    write(path)?
+    std.sys.Stdio.write_out("$path: 2 pages, 100 x 150 mm\n")?
+}

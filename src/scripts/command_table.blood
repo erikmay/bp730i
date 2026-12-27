@@ -1,0 +1,28 @@
+/// Keeps the command table in README.md in step with `COMMANDS`. Run
+/// `blood run bp730i.command_table.main` to update it, or add `-- --check` to only compare.
+namespace bp730i.command_table
+
+priv const TABLE_START: str = "<!-- command-table:start -->"
+priv const TABLE_END: str = "<!-- command-table:end -->"
+
+/// `readme` with the text between the markers replaced by the current table, or `.None` without markers.
+pub fn update(readme: str) -> Option<str> {
+    let .Some(start) = (try readme.find(TABLE_START)).ok() else { return .None }
+    let .Some(end) = (try readme.find(TABLE_END)).ok() else { return .None }
+    .Some("${readme[..start]}$TABLE_START\n\n${bp730i.command_table()}\n\n${readme[end..]}")
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let readme = std.sys.Fs.read_text("README.md")?
+    let .Some(updated) = update(readme) else {
+        std.sys.Stdio.eprintln("README.md has no command-table markers")
+        return 1
+    }
+    if updated == readme { return 0 }
+    if std.sys.Env.arg(0) == .Some("--check") {
+        std.sys.Stdio.eprintln("README.md command table is out of date. Run: blood run bp730i.command_table.main")
+        return 1
+    }
+    std.sys.write_text("README.md", updated)?
+    0
+}

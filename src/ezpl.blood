@@ -1,0 +1,314 @@
+/// EZPL job/settings encoding, bitmap decoding, control/query commands, and status reply decoding.
+namespace bp730i
+
+priv const EZPL_CRLF: str = "\r\n"
+
+/// One-way commands that change printer state or move media.
+@derive(Copy, Eq, Show)
+pub enum Control {
+    Calibrate,
+    Feed,
+    Cancel,
+    SelfTest,
+    /// Restarts the printer like a power cycle and drops any half-received job from its buffer.
+    Reset,
+}
+
+/// CLI and wire name of a control command (e.g. `"self-test"`).
+pub fn Control.name(c: Control) -> str {
+    match c {
+        .Calibrate => "calibrate",
+        .Feed => "feed",
+        .Cancel => "cancel",
+        .SelfTest => "self-test",
+        .Reset => "reset",
+    }
+}
+
+/// ASCII EZPL command bytes to send for a control action.
+pub fn Control.command(c: Control) -> str {
+    match c {
+        .Calibrate => "~S,SENSOR\r\n",
+        .Feed => "~S,FEED\r\n",
+        .Cancel => "~S,CANCEL\r\n",
+        .SelfTest => "~V\r\n",
+        .Reset => "~Z\r\n",
+    }
+}
+
+/// Commands that make the printer answer. Answers only arrive over TCP.
+@derive(Copy, Eq, Show)
+pub enum Query { Status, Config, Version }
+
+/// CLI name of a query command.
+pub fn Query.name(q: Query) -> str {
+    match q {
+        .Status => "status",
+        .Config => "config",
+        .Version => "version",
+    }
+}
+
+/// ASCII EZPL command bytes to send for a query.
+pub fn Query.command(q: Query) -> str {
+    match q {
+        .Status => "^XSET,IMMEDIATE,1\r\n~S,STATUS\r\n",
+        .Config => "^XGET,CONFIG\r\n",
+        .Version => "~B\r\n",
+    }
+}
+
+/// Rounds half away from zero on whole micrometres, like the driver (Measurement::MM10 via MulDiv),
+/// formatted with one decimal place (`(-0).toFixed(1)` is `"0.0"` in JavaScript).
+priv fn mm_one_decimal(mm: f64) -> str {
+    let um = js_round(mm.abs() * 1000.0)
+    let tenths = js_round(um / 100.0)
+    if tenths == 0.0 {
+        return "0.0"
+    }
+    let sign = if mm < 0.0 { "-" } else { "" }
+    let t = tenths.to_u64()
+    "$sign${t / 10}.${t % 10}"
+}
+
+priv fn ezpl_push_line(mut out: std.bytes.Bytes, line: str) {
+    out.push_str(line)
+    out.push_str(EZPL_CRLF)
+}
+
+priv fn ezpl_push_persistent_config_lines(mut out: std.bytes.Bytes, s: PrintSettings) {
+    if s.method is .Some(m) {
+        ezpl_push_line(mut out, match m {
+            .ThermalTransfer => "^AT",
+            .DirectThermal => "^AD",
+        })
+    }
+    if s.post_print is .Some(p) {
+        ezpl_push_line(mut out, if p is .Peel { "^O1" } else { "^O0" })
+        match p {
+            .Cut { every } => ezpl_push_line(mut out, "^D${every.to_i64()}"),
+            .BatchCut => ezpl_push_line(mut out, "^Db"),
+            .Tear | .Peel => ezpl_push_line(mut out, "^D0"),
+        }
+    }
+    if s.speed_ips is .Some(v) {
+        ezpl_push_line(mut out, "^S${v.to_i64()}")
+    }
+    if s.darkness is .Some(v) {
+        ezpl_push_line(mut out, "^H${v.to_i64()}")
+    }
+    if s.sensor is .Some(sensor) {
+        ezpl_push_line(mut out, match sensor {
+            .Reflective => "^G0",
+            .SeeThrough => "^G1",
+            .Auto => "^G2",
+        })
+    }
+    if s.home_x_mm is .Some(v) {
+        ezpl_push_line(mut out, "^R${mm_to_dots(v)}")
+    }
+}
+
+priv fn ezpl_push_format_lines(mut out: std.bytes.Bytes, s: PrintSettings) {
+    if s.length_mm is .Some(length_mm) && s.sensing is .Some(sensing) {
+        let len = mm_one_decimal(length_mm)
+        match sensing {
+            .Gap { gap_mm } => ezpl_push_line(mut out, "^Q$len,${mm_one_decimal(gap_mm)}"),
+            .BlackMark { mark_mm, offset_mm } => {
+                let sign = if offset_mm < 0.0 { "-" } else { "+" }
+                let mark = mm_one_decimal(mark_mm)
+                let off = mm_one_decimal(offset_mm.abs())
+                ezpl_push_line(mut out, "^Q$len,$mark,$off$sign")
+            },
+            .Continuous { feed_mm } => ezpl_push_line(mut out, "^Q$len,0,${mm_one_decimal(feed_mm)}"),
+        }
+    }
+    if s.width_mm is .Some(v) {
+        ezpl_push_line(mut out, "^W${js_round(v).to_i64()}")
+    }
+    if s.home_y_mm is .Some(v) {
+        let dots = mm_to_dots(v)
+        let prefix = if dots >= 0 { "+" } else { "" }
+        ezpl_push_line(mut out, "~Q$prefix$dots")
+    }
+    if s.stop_position_mm is .Some(v) {
+        ezpl_push_line(mut out, "^E${mm_one_decimal(v)}")
+    }
+}
+
+/// Validates the settings and encodes a complete print job: setup commands and one label format per page.
+/// `pages` holds one bitmap per label, each already at the label size in dots (`render_labels` makes them so).
+/// The printer prints every page `copies` times.
+pub fn encode_job(settings: PrintSettings, pages: [Bitmap], copies: f64) -> Vec<u8> fails { SettingsError } {
+    validate_settings(settings, copies)?
+    let out = std.bytes.Bytes.new()
+    ezpl_push_persistent_config_lines(mut out, settings)
+    ezpl_push_line(mut out, "^C1")
+
+    let format = std.bytes.Bytes.new()
+    ezpl_push_line(mut format, "^P${copies.to_i64()}")
+    ezpl_push_format_lines(mut format, settings)
+    let l_line: str = "^L"
+    if settings.mirror { l_line.push_byte('M') }
+    if settings.inverse { l_line.push_byte('I') }
+    ezpl_push_line(mut format, l_line)
+    let format_bytes = format.view_of()
+
+    for page in pages {
+        out.push_bytes(format_bytes)
+        out.push_str("Q0,0,${page.bytes_per_row},${page.height}\r")
+        out.push_bytes(page.data)
+        out.push_str("\r\nE\r\n")
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Validates the settings and encodes them without a label. The printer stores them.
+pub fn encode_settings(settings: PrintSettings) -> Vec<u8> fails { SettingsError } {
+    validate_settings(settings, 1.0)?
+    let out = std.bytes.Bytes.new()
+    ezpl_push_persistent_config_lines(mut out, settings)
+    ezpl_push_format_lines(mut out, settings)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@derive(Copy)
+priv struct EzplParsedHeader {
+    bytes_per_row: u64,
+    height: u64,
+    data_start: u64,
+}
+
+/// Parses one or more ASCII decimal digits starting at `at`, saturating at `std.u64.MAX` so
+/// malformed or huge numbers never trap. Returns `.None` if no digit is at `at`.
+priv fn ezpl_scan_digits(data: [u8], at: u64) -> Option<(u64, u64)> {
+    let n = data.len()
+    let i = at
+    let val: u64 = 0
+    while i < n && std.text.is_ascii_digit(data[i]) {
+        let d = (data[i] - '0').to_u64()
+        val = if val <= (std.u64.MAX - d) / 10 { val * 10 + d } else { std.u64.MAX }
+        i += 1
+    }
+    if i == at { .None } else { .Some((val, i)) }
+}
+
+/// Attempts to match `Q(\d+),(\d+),(\d+),(\d+)[\r\n]` at exact byte offset `q_pos`.
+priv fn ezpl_match_q_header(data: [u8], q_pos: u64) -> Option<EzplParsedHeader> {
+    let n = data.len()
+    if q_pos >= n || data[q_pos] != 'Q' { return .None }
+    let .Some((_, i1)) = ezpl_scan_digits(data, q_pos + 1) else { return .None }
+    if i1 >= n || data[i1] != ',' { return .None }
+    let .Some((_, i2)) = ezpl_scan_digits(data, i1 + 1) else { return .None }
+    if i2 >= n || data[i2] != ',' { return .None }
+    let .Some((bpr, i3)) = ezpl_scan_digits(data, i2 + 1) else { return .None }
+    if i3 >= n || data[i3] != ',' { return .None }
+    let .Some((height, i4)) = ezpl_scan_digits(data, i3 + 1) else { return .None }
+    if i4 >= n || (data[i4] != '\r' && data[i4] != '\n') { return .None }
+    .Some(EzplParsedHeader { bytes_per_row: bpr, height, data_start: i4 + 1 })
+}
+
+/// Extracts the bitmaps of an encoded job. Used for previews and round-trip checks.
+/// Matches `(?:^|\r\n)Q(\d+),(\d+),(\d+),(\d+)[\r\n]` over raw bytes and skips past each
+/// image's payload so image bytes resembling a `Q` header are ignored. Truncated payloads
+/// clamp cleanly to the end of `data` without trapping.
+pub fn decode_graphics(data: [u8]) -> Vec<Bitmap> {
+    let out: Vec<Bitmap> = []
+    let n = data.len()
+    let pos: u64 = 0
+    while pos < n {
+        let matched: Option<EzplParsedHeader> = if pos == 0 {
+            let at_start = ezpl_match_q_header(data, 0)
+            if at_start is .Some(_) {
+                at_start
+            } else if n >= 2 && data[0] == '\r' && data[1] == '\n' {
+                ezpl_match_q_header(data, 2)
+            } else {
+                .None
+            }
+        } else if pos + 2 <= n && data[pos] == '\r' && data[pos + 1] == '\n' {
+            ezpl_match_q_header(data, pos + 2)
+        } else {
+            .None
+        }
+        if matched is .Some(hdr) {
+            let start = hdr.data_start
+            let remaining = n - start
+            let end = if hdr.bytes_per_row == 0 || hdr.height == 0 {
+                start
+            } else if hdr.bytes_per_row > remaining / hdr.height {
+                n
+            } else {
+                start + hdr.bytes_per_row * hdr.height
+            }
+            let width = if hdr.bytes_per_row <= std.u64.MAX / 8 {
+                hdr.bytes_per_row * 8
+            } else {
+                std.u64.MAX
+            }
+            let buf = std.bytes.Bytes.with_capacity(end - start)
+            buf.push_bytes(data[start..end])
+            out.push(Bitmap {
+                width,
+                height: hdr.height,
+                bytes_per_row: hdr.bytes_per_row,
+                data: std.bytes.Bytes.into_vec(move buf),
+            })
+            pos = end
+        } else {
+            pos += 1
+        }
+    }
+    out
+}
+
+/// ~S,CHECK / ~S,STATUS codes. Source: EZPL Programmer's Manual Rev. O.4 p.80; the driver maps the same codes.
+priv fn ezpl_status_description(code: str) -> str {
+    if code == "00" { "Ready" }
+    else if code == "01" { "Media empty or media jam" }
+    else if code == "02" { "Media jam" }
+    else if code == "03" { "Ribbon empty" }
+    else if code == "04" { "Print head open" }
+    else if code == "05" { "Rewinder full" }
+    else if code == "06" { "File system full" }
+    else if code == "07" { "Filename not found" }
+    else if code == "08" { "Duplicate name" }
+    else if code == "09" { "Syntax error" }
+    else if code == "10" { "Cutter jam" }
+    else if code == "11" { "Extended memory not found" }
+    else if code == "13" { "Waiting for label removal (peel)" }
+    else if code == "20" { "Pause" }
+    else if code == "21" { "Setting mode" }
+    else if code == "22" { "Keyboard mode" }
+    else if code == "50" { "Printing" }
+    else if code == "60" { "Data in process" }
+    else if code == "62" { "Print head overheat" }
+    else { "unknown code" }
+}
+
+/// Trims a TCP printer reply and, for `Query.Status`, appends the decoded status line when the
+/// trimmed reply ends with `aa,nnnnn`.
+pub fn describe_reply(query: Query, reply: str) -> str {
+    let text = js_trim(reply)
+    if query is .Status {
+        let n = text.len()
+        if n >= 8 {
+            let p = n - 8
+            if std.text.is_ascii_digit(text.byte(p)) &&
+               std.text.is_ascii_digit(text.byte(p + 1)) &&
+               text.byte(p + 2) == ',' &&
+               std.text.is_ascii_digit(text.byte(p + 3)) &&
+               std.text.is_ascii_digit(text.byte(p + 4)) &&
+               std.text.is_ascii_digit(text.byte(p + 5)) &&
+               std.text.is_ascii_digit(text.byte(p + 6)) &&
+               std.text.is_ascii_digit(text.byte(p + 7)) {
+                let code: view str = text[p..p + 2]
+                let count_str: view str = text[p + 3..n]
+                let count = std.num.parse_u64(count_str) ?? 0
+                let desc = ezpl_status_description(code)
+                return "$text\nStatus $code: $desc, $count labels left in job"
+            }
+        }
+    }
+    text
+}

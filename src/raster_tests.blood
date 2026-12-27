@@ -1,0 +1,57 @@
+/// Expected packed rows come from the TypeScript rasterizer.
+namespace bp730i
+
+test "rasterize fits and turns only when image and label orientations disagree" {
+    let img = GrayImage { width: 17, height: 11, data: [((i * 71 + i * i * 13 + 3) % 256).to_u8() for i in 0u64..187] }
+    let bmp = rasterize(img, 13, 9, ImageOptions {})
+    assert bmp.bytes_per_row == 2
+    assert bmp.data == [0, 0, 128, 96, 136, 224, 32, 96, 2, 48, 204, 16, 236, 48, 244, 224, 224, 232]
+    assert rasterize(img, 9, 13, ImageOptions {}).data ==
+        [121, 128, 120, 0, 114, 0, 32, 0, 25, 0, 56, 0, 4, 0, 0, 0, 97, 0, 99, 128, 119, 128, 28, 0, 64, 0]
+    let photo = ImageOptions { rotate: .R90, scale: .Fill, offset_x_dots: -2, offset_y_dots: 3, dither: .Ordered, photo: true }
+    assert rasterize(img, 13, 9, photo).data == [0, 0, 162, 32, 0, 0, 168, 128, 16, 0, 32, 160, 64, 0, 170, 160, 0, 0]
+    let upside_down = ImageOptions { rotate: .R180, scale: .None, dither: .FloydSteinberg }
+    assert rasterize(img, 13, 9, upside_down).data == [117, 56, 145, 168, 211, 216, 76, 200, 147, 0, 170, 56, 54, 80, 234, 192, 200, 168]
+    let light = ImageOptions { rotate: .R270, dither: .Ordered, threshold: 1.0 }
+    assert rasterize(img, 13, 9, light).data == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 0, 0]
+    let dark = ImageOptions { threshold: 255.0, dither: .FloydSteinberg, photo: true }
+    assert rasterize(img, 13, 9, dark).data == [0, 0, 170, 168, 128, 64, 18, 32, 128, 16, 74, 136, 148, 32, 160, 136, 196, 32]
+}
+
+test "Floyd-Steinberg rounds after every error store" {
+    // At byte 22 a double-precision error buffer would give 154 instead of 155.
+    let state: u32 = 177574
+    let data: Vec<u8> = []
+    for _ in 0..153 {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223)
+        data.push((state >> 24).to_u8())
+    }
+    let img = GrayImage { width: 17, height: 9, data }
+    assert rasterize(img, 17, 9, ImageOptions { dither: .FloydSteinberg }).data ==
+        [170, 144, 0, 204, 181, 0, 20, 137, 128, 83, 58, 0, 106, 209, 0, 12, 181, 0, 238, 238, 128, 59, 155, 128, 122, 36, 0]
+}
+
+test "layout centers and crops near-size barcode pages without blurring the bars" {
+    let img = GrayImage { width: 101, height: 1, data: [((x % 2) * 255).to_u8() for x in 0u64..101] }
+    let near = rasterize(img, 100, 1, ImageOptions {})
+    assert near.data == [170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 160]
+    let smaller = rasterize(img, 99, 1, ImageOptions {})
+    assert smaller.data == Vec.filled(13, 0)
+    let black = GrayImage { width: 1, height: 1, data: [0] }
+    let centered = ImageOptions { scale: .None }
+    assert rasterize(black, 4, 2, centered).data == [0, 32]
+    assert rasterize(black, 4, 2, ImageOptions { offset_x_dots: -3, ..centered }).data == [0, 0]
+    assert rasterize(black, 4, 2, ImageOptions { offset_y_dots: std.i64.MAX, ..centered }).data == [0, 0]
+}
+
+test "photo tones stretch percentiles before gamma correction" {
+    let data: Vec<u8> = Vec.filled(200, 125)
+    data[0] = 0
+    data[1] = 100
+    data[197] = 150
+    data[198] = 180
+    data[199] = 255
+    let toned = photo_tone(GrayImage { width: 200, height: 1, data })
+    assert toned.data[1] == 0 && toned.data[2] == 202 && toned.data[197] == 255
+    assert photo_tone(GrayImage { width: 2, height: 1, data: [255, 255] }).data == [0, 0]
+}

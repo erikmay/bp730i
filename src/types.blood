@@ -1,0 +1,89 @@
+/// Shared types: media and print settings, images, jobs and errors.
+namespace bp730i
+
+/// How the printer finds the start of a label.
+@derive(Copy, Eq, Show)
+pub enum MediaSensing {
+    Gap { gap_mm: f64 },
+    /// `offset_mm` is the distance from the mark to the top of form. Negative means inside the mark.
+    BlackMark { mark_mm: f64, offset_mm: f64 },
+    /// `feed_mm` is extra feed after each label.
+    Continuous { feed_mm: f64 },
+}
+
+@derive(Copy, Eq, Show)
+pub enum PrintMethod { DirectThermal, ThermalTransfer }
+
+@derive(Copy, Eq, Show)
+pub enum PostPrint {
+    Tear,
+    Peel,
+    /// Cut after every `every` labels.
+    Cut { every: f64 },
+    /// One cut after the last label of the job.
+    BatchCut,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SensorType { Reflective, SeeThrough, Auto }
+
+/// Media and print settings. A `.None` field sends no command, so the printer keeps its stored value.
+/// Numbers stay `f64` until `validate_settings` has accepted them, so its error can show what was given.
+@derive(Eq, Show)
+pub struct PrintSettings {
+    pub width_mm: Option<f64> = .None,
+    /// Sent (`^Q`) only together with `sensing`, because `^Q` also sets the gap or mark.
+    pub length_mm: Option<f64> = .None,
+    pub sensing: Option<MediaSensing> = .None,
+    pub sensor: Option<SensorType> = .None,
+    pub method: Option<PrintMethod> = .None,
+    /// Godex darkness scale 0..19 (GoLabel and the printer menu).
+    pub darkness: Option<f64> = .None,
+    /// Inches per second. The BP730i accepts 2..5.
+    pub speed_ips: Option<f64> = .None,
+    pub post_print: Option<PostPrint> = .None,
+    /// Where the label stops after printing (`^E`, 0..40). Tear 12..16, cutter 28..30 per the Labelident support PDF.
+    pub stop_position_mm: Option<f64> = .None,
+    /// Printer-side left margin (`^R`). 0 or more.
+    pub home_x_mm: Option<f64> = .None,
+    /// Printer-side vertical start offset (`~Q`). Can be negative.
+    pub home_y_mm: Option<f64> = .None,
+    pub mirror: bool = false,
+    pub inverse: bool = false,
+}
+
+/// 8-bit grayscale image. 0 is black, 255 is white. Rows are packed without padding.
+@derive(Eq)
+pub struct GrayImage {
+    pub width: u64,
+    pub height: u64,
+    pub data: Vec<u8>,
+}
+
+/// 1-bit image as the printer expects it: 1 is black, most significant bit first, rows padded to a full byte.
+@derive(Eq)
+pub struct Bitmap {
+    pub width: u64,
+    pub height: u64,
+    pub bytes_per_row: u64,
+    pub data: Vec<u8>,
+}
+
+/// PDF pages to print, counted from 1. `last` is inclusive, and `.None` means the last page.
+@derive(Copy, Eq, Show)
+pub struct PageRange {
+    pub first: u64,
+    pub last: Option<u64> = .None,
+}
+
+/// Lists every setting that is out of range.
+@derive(Eq, Show)
+pub struct SettingsError { pub message: str }
+
+/// An input file could not be read, decoded or rendered.
+@derive(Eq, Show)
+pub struct RenderError { pub message: str }
+
+/// The job did not reach the printer, queue or file.
+@derive(Eq, Show)
+pub struct TransportError { pub message: str }

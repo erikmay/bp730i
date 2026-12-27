@@ -1,0 +1,15 @@
+namespace bp730i
+
+test "preview is an 8-bit grayscale PNG with no padding dots" {
+    let bmp = Bitmap { width: 9, height: 2, bytes_per_row: 2, data: [0x81, 0xff, 0x7e, 0x7f] }
+    let png = bitmap_to_png(bmp)?
+    assert png[24] == 8 && png[25] == 0
+    let expected = GrayImage { width: 9, height: 2, data: [0, 255, 255, 255, 255, 255, 255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 255] }
+    assert bitmap_to_gray(bmp) == expected
+    assert flatten_on_white(image.png_decode(png, image.Caps {}, .Libpng)?) == expected
+}
+
+test "preview rejects a truncated bitmap before unpacking it" {
+    let bmp = Bitmap { width: 9, height: 2, bytes_per_row: 2, data: [0x81, 0xff, 0x7e] }
+    assert (try bitmap_to_png(bmp)).is_err()
+}

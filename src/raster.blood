@@ -1,0 +1,226 @@
+/// Turn grayscale pages into the packed, one-bit rows used by EZPL.
+namespace bp730i
+
+/// Clockwise rotation. Auto turns the page only if portrait and landscape disagree.
+@derive(Copy, Eq, Show)
+pub enum Rotation { Auto, R0, R90, R180, R270 }
+
+/// Fit keeps the entire image, Fill crops it, and None preserves printer dots.
+@derive(Copy, Eq, Show)
+pub enum ScaleMode { Fit, Fill, None }
+
+/// How to reduce each gray level to one printer dot.
+@derive(Copy, Eq, Show)
+pub enum Dither { Threshold, FloydSteinberg, Ordered }
+
+/// Image placement and tone controls for one label.
+@derive(Copy, Eq, Show)
+pub struct ImageOptions {
+    pub scale: ScaleMode = .Fit,
+    pub rotate: Rotation = .Auto,
+    pub dither: Dither = .Threshold,
+    /// Pixels below this level print black. Also biases both dithering modes.
+    pub threshold: f64 = 128.0,
+    pub offset_x_dots: i64 = 0,
+    pub offset_y_dots: i64 = 0,
+    /// Stretch contrast and lighten midtones to compensate for thermal dot gain.
+    pub photo: bool = false,
+}
+
+priv fn percentile(histogram: [u64], target: f64) -> u64 {
+    let seen: u64 = 0
+    for v in 0..histogram.len() {
+        seen += histogram[v]
+        if seen.to_f64() >= target { return v }
+    }
+    255
+}
+
+// Thermal dots print larger than one pixel. Gamma 3 was tuned on the BP730i
+// because whole areas of a dithered photo otherwise closed to black.
+priv fn photo_table(lo: u64, hi: u64) -> [u8; 256] {
+    let table = [0u8; 256]
+    for v in lo..table.len() {
+        let level = std.f64.min(1.0, (v - lo).to_f64() / (hi - lo).to_f64())
+        table[v] = js_round(255.0 * level.pow(1.0 / 3.0)).to_u8()
+    }
+    table
+}
+
+priv fn photo_tone(img: GrayImage) -> GrayImage {
+    let histogram = [0u64; 256]
+    for v in img.data { histogram[v.to_u64()] += 1 }
+    let count = img.data.len().to_f64()
+    let lo = percentile(histogram, count * 0.01)
+    let hi = std.num.max(lo + 1, percentile(histogram, count * 0.99))
+    let table = photo_table(lo, hi)
+    let data = [table[v.to_u64()] for v in img.data]
+    GrayImage { width: img.width, height: img.height, data }
+}
+
+priv fn rotate_page(img: GrayImage, rotation: Rotation) -> GrayImage {
+    let w = img.width
+    let h = img.height
+    let data: Vec<u8> = Vec.filled(w * h, 0)
+    for y in 0..h {
+        for x in 0..w {
+            let at = match rotation {
+                .R90 => x * h + (h - 1 - y),
+                .R180 => (h - 1 - y) * w + (w - 1 - x),
+                .R270 => (w - 1 - x) * h + y,
+                .R0 | .Auto => y * w + x,
+            }
+            data[at] = img.data[y * w + x]
+        }
+    }
+    if rotation is .R90 | .R270 {
+        GrayImage { width: h, height: w, data }
+    } else {
+        GrayImage { width: w, height: h, data }
+    }
+}
+
+priv fn scaled_size(img: GrayImage, width: u64, height: u64, scale: ScaleMode) -> (u64, u64) {
+    if scale is .None { return (img.width, img.height) }
+    let fx = width.to_f64() / img.width.to_f64()
+    let fy = height.to_f64() / img.height.to_f64()
+    let f = if scale is .Fit { fx.min(fy) } else { fx.max(fy) }
+    // PDF pages round up (100 mm becomes 1182 dots instead of 1181). Resampling
+    // within 1% only blurs barcode bars, so center and crop those pages.
+    if (f - 1.0).abs() <= 0.01 { return (img.width, img.height) }
+    let w = std.num.max(1, js_round(img.width.to_f64() * f).to_u64())
+    let h = std.num.max(1, js_round(img.height.to_f64() * f).to_u64())
+    (w, h)
+}
+
+priv fn sample_span(i: u64, step: f64, size: u64) -> (u64, u64) {
+    let first = (i.to_f64() * step).floor().to_u64()
+    let end = ((i + 1).to_f64() * step).ceil().to_u64()
+    (first, std.num.min(size, std.num.max(first + 1, end)))
+}
+
+priv fn layout(img: GrayImage, width: u64, height: u64, opts: ImageOptions) -> GrayImage {
+    let out = GrayImage { width, height, data: Vec.filled(width * height, 255) }
+    if img.width == 0 || img.height == 0 || width == 0 || height == 0 { return out }
+    let (w, h) = scaled_size(img, width, height, opts.scale)
+    let left = js_round((width.to_f64() - w.to_f64()) / 2.0) + opts.offset_x_dots.to_f64()
+    let top = js_round((height.to_f64() - h.to_f64()) / 2.0) + opts.offset_y_dots.to_f64()
+    // Float-to-unsigned casts clamp negative coordinates to zero. Clip before
+    // resampling so Fill never allocates a huge off-label intermediate.
+    let x0 = left.to_u64()
+    let y0 = top.to_u64()
+    let x1 = std.num.min(width, (left + w.to_f64()).to_u64())
+    let y1 = std.num.min(height, (top + h.to_f64()).to_u64())
+    if x0 >= x1 || y0 >= y1 { return out }
+    let sx = img.width.to_f64() / w.to_f64()
+    let sy = img.height.to_f64() / h.to_f64()
+    for y in y0..y1 {
+        let row = y * width
+        let src_y = (y.to_f64() - top).to_u64()
+        if w == img.width && h == img.height {
+            let start = src_y * w + (x0.to_f64() - left).to_u64()
+            let _ = std.slice.copy_bytes(mut out.data.slice_mut(row + x0, row + x1), img.data[start..start + (x1 - x0)])
+            continue
+        }
+        let (from_y, to_y) = sample_span(src_y, sy, img.height)
+        for x in x0..x1 {
+            let (from_x, to_x) = sample_span((x.to_f64() - left).to_u64(), sx, img.width)
+            let sum: u64 = 0
+            for yy in from_y..to_y {
+                let src = yy * img.width
+                for xx in from_x..to_x { sum += img.data[src + xx].to_u64() }
+            }
+            out.data[row + x] = js_round(sum.to_f64() / ((to_y - from_y) * (to_x - from_x)).to_f64()).to_u8()
+        }
+    }
+    out
+}
+
+priv const BAYER8: [u8; 64] = [
+     0, 32,  8, 40,  2, 34, 10, 42,
+    48, 16, 56, 24, 50, 18, 58, 26,
+    12, 44,  4, 36, 14, 46,  6, 38,
+    60, 28, 52, 20, 62, 30, 54, 22,
+     3, 35, 11, 43,  1, 33,  9, 41,
+    51, 19, 59, 27, 49, 17, 57, 25,
+    15, 47,  7, 39, 13, 45,  5, 37,
+    63, 31, 55, 23, 61, 29, 53, 21,
+]
+
+priv fn dot_mask(x: u64) -> u8 { 0x80 >> (x & 7).to_u8() }
+
+// Match JavaScript's Float32Array stores. Each addition runs in double
+// precision, then rounds back to single before the next neighbor adds to it.
+priv fn diffuse(img: GrayImage, threshold: f64, mut bmp: Bitmap) {
+    let w = img.width
+    let err = [v.to_f32() for v in img.data]
+    for y in 0..img.height {
+        for x in 0..w {
+            let i = y * w + x
+            let old = err[i].to_f64()
+            let black = old < threshold
+            if black { bmp.data[y * bmp.bytes_per_row + x / 8] |= dot_mask(x) }
+            let e = old - (if black { 0.0 } else { 255.0 })
+            if x + 1 < w { err[i + 1] = (err[i + 1].to_f64() + e * 7.0 / 16.0).to_f32() }
+            if y + 1 < img.height {
+                if x > 0 { err[i + w - 1] = (err[i + w - 1].to_f64() + e * 3.0 / 16.0).to_f32() }
+                err[i + w] = (err[i + w].to_f64() + e * 5.0 / 16.0).to_f32()
+                if x + 1 < w { err[i + w + 1] = (err[i + w + 1].to_f64() + e / 16.0).to_f32() }
+            }
+        }
+    }
+}
+
+priv fn to_bitmap(img: GrayImage, opts: ImageOptions) -> Bitmap {
+    let stride = (img.width + 7) / 8
+    let bmp = Bitmap {
+        width: img.width, height: img.height, bytes_per_row: stride,
+        data: Vec.filled(stride * img.height, 0),
+    }
+    if opts.dither is .FloydSteinberg {
+        diffuse(img, opts.threshold, mut bmp)
+        return bmp
+    }
+    let bias = opts.threshold - 128.0
+    for y in 0..img.height {
+        for x in 0..img.width {
+            let threshold = if opts.dither is .Ordered {
+                (BAYER8[(y & 7) * 8 + (x & 7)].to_f64() + 0.5) / 64.0 * 255.0 + bias
+            } else { opts.threshold }
+            if img.data[y * img.width + x].to_f64() < threshold {
+                bmp.data[y * stride + x / 8] |= dot_mask(x)
+            }
+        }
+    }
+    bmp
+}
+
+/// Tone, rotate, center and dither a page at the label's dot dimensions.
+pub fn rasterize(img: GrayImage, width_dots: u64, height_dots: u64, opts: ImageOptions) -> Bitmap {
+    if opts.photo { return place_page(photo_tone(img), width_dots, height_dots, opts) }
+    place_page(img, width_dots, height_dots, opts)
+}
+
+priv fn place_page(img: GrayImage, width_dots: u64, height_dots: u64, opts: ImageOptions) -> Bitmap {
+    let turn = (img.width > img.height && width_dots < height_dots)
+        || (img.width < img.height && width_dots > height_dots)
+    let rotation = if opts.rotate is .Auto && turn { Rotation.R90 } else { opts.rotate }
+    let page = if rotation is .R0 | .Auto {
+        layout(img, width_dots, height_dots, opts)
+    } else {
+        layout(rotate_page(img, rotation), width_dots, height_dots, opts)
+    }
+    to_bitmap(page, opts)
+}
+
+/// Unpack the printable dots, ignoring the padding at the end of each row.
+pub fn bitmap_to_gray(bmp: Bitmap) -> GrayImage {
+    let data: Vec<u8> = Vec.with_capacity(bmp.width * bmp.height)
+    for y in 0..bmp.height {
+        for x in 0..bmp.width {
+            let black = bmp.data[y * bmp.bytes_per_row + x / 8] & dot_mask(x) != 0
+            data.push(if black { 0 } else { 255 })
+        }
+    }
+    GrayImage { width: bmp.width, height: bmp.height, data }
+}

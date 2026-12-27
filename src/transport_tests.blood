@@ -1,0 +1,276 @@
+namespace bp730i
+
+test "describes targets" {
+    assert Transport.Cups("Q").describe() == "CUPS queue Q"
+    assert (Transport.Tcp { host: "h", port: 9100 }).describe() == "tcp://h:9100"
+    assert Transport.File("-").describe() == "stdout"
+    assert Transport.File("a/b").describe() == "file a/b"
+}
+
+test "lp gets the queue, raw mode and the title" {
+    assert lp_command("Q", "a b.pdf") == ["lp", "-d", "Q", "-o", "raw", "-t", "a b.pdf"]
+}
+
+test "finds the printer in the lpinfo listing" {
+    assert usb_uri_in("network socket\n  direct   usb://Godex/bp730I?serial=1  x\ndirect usb://Godex/BP730i?serial=2\n") == .Some("usb://Godex/bp730I?serial=1")
+    assert usb_uri_in("direct usb://Other/Printer\nnetwork ipp://BP730i\ndirect") == .None
+}
+
+test "setup commands use the given device" {
+    provide { std.sys.Process.Test } {
+        let commands = queue_setup_commands(QueueSetup { queue: "Q", uri: .Some("usb://x"), ppd: "P" })?
+        assert commands[0] == ["lpadmin", "-p", "Q", "-E", "-v", "usb://x", "-P", "P", "-D", "Labelident BP730i (raw)"]
+        assert commands[1] == ["cupsenable", "Q"]
+        assert commands[2] == ["cupsaccept", "Q"]
+    }
+}
+
+test "setup without a printer explains what to do" {
+    provide { std.sys.Process.Test } {
+        let failed = (try queue_setup_commands(QueueSetup { queue: "Q", uri: .None, ppd: "P" })).err()
+        assert failed == .Some(TransportError { message: "No BP730i USB device found by lpinfo -v. Connect and power on the printer, or pass --uri." })
+    }
+}
+
+priv fn shell(script: str) -> Vec<str> { ["/bin/sh", "-c", script.clone()] }
+
+test "a program gets all input and its output is kept" {
+    provide { std.sys.SystemProcess } {
+        let input: Vec<u8> = Vec.filled(3_000_000, 7)
+        let r = run_with_input(shell("wc -c; echo warn >&2"), input)?
+        assert r.code == 0 && r.stdout.trim() == "3000000" && r.stderr == "warn\n"
+    }
+}
+
+test "a program that writes a lot before it reads does not deadlock" {
+    provide { std.sys.SystemProcess } {
+        let input: Vec<u8> = Vec.filled(1_500_000, 7)
+        let r = run_with_input(shell("head -c 1000000 /dev/zero; head -c 1000000 /dev/zero >&2; wc -c >/dev/null"), input)?
+        assert r.code == 0 && r.stdout.len() == 1_000_000 && r.stderr.len() == 1_000_000
+    }
+}
+
+test "a program that does not read its input reports its own exit code" {
+    provide { std.sys.SystemProcess } {
+        let input: Vec<u8> = Vec.filled(3_000_000, 7)
+        let refused = run_with_input(shell("echo no queue >&2; exit 3"), input)?
+        assert refused.code == 3 && refused.stderr == "no queue\n"
+        assert run_with_input(shell("exit 0"), input)?.code == 0
+        assert run_with_input(shell("kill -9 $$$$"), input)?.code == 137
+    }
+}
+
+test "a program on the terminal answers its exit code" {
+    provide { std.sys.SystemProcess } {
+        assert run_inherited(shell("exit 4"))? == 4
+        assert run_inherited(shell("true"))? == 0
+        // The program ignores SIGPIPE itself. Its children must not.
+        std.sys.Process.ignore_sigpipe()
+        assert run_inherited(shell("kill -PIPE $$$$; exit 3"))? == 128 + 13
+    }
+}
+
+test "file names that look like a stream name stay in the message" {
+    assert system_error(std.sys.io(.NotFound, "<missing"), "open").message == "ENOENT: no such file or directory, open '<missing'"
+    assert system_error(std.sys.io(.BrokenPipe, "<stdout>"), "write").message == "EPIPE: broken pipe, write"
+}
+
+test "a missing program is named" {
+    provide { std.sys.SystemProcess } {
+        assert (try run_with_input(["bp730i-no-such-program"], "")).err() == .Some(TransportError { message: "Executable not found in $$PATH: \"bp730i-no-such-program\"" })
+    }
+}
+
+test "file output creates missing directories" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("bp730i")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        write_file(dir.join("a/b/job")?, "one, longer")?
+        write_file(dir.join("a/b/job")?, "two")?
+        assert std.sys.Fs.read_text(dir.join("a/b/job")?)? == "two"
+        let blocked = dir.join("a/b/job/x")?
+        assert (try write_file(blocked, "")).err() == .Some(TransportError { message: "ENOTDIR: not a directory, open '$blocked'" })
+        let folder = dir.join("a")?
+        assert (try write_file(folder, "")).err() == .Some(TransportError { message: "EISDIR: illegal operation on a directory, open '$folder'" })
+    }
+}
+
+/// How the fake printer behaves, and what it has seen.
+priv struct Printer {
+    /// Bytes taken per send. 0 means the printer never reads.
+    chunk: u64 = 1000,
+    /// The connection is gone once this many bytes have arrived.
+    closes_after: u64 = std.u64.MAX,
+    /// Answers with the time in ms at which each arrives.
+    replies: Vec<(u64, str)> = [],
+    /// The printer closes at this time in ms.
+    closes_at_ms: u64 = std.u64.MAX,
+    got: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Every second send finds the socket full.
+    full: bool = false,
+    ended: bool = false,
+}
+
+/// A printer at the other end of every connection. It answers by the clock of the test.
+priv layer FakePrinter(move printer: std.sync.Shared<std.sync.Mutex<Printer>>): std.sys.Net needs { std.sys.Net, std.sys.Clock } {
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Net.socket(.V4, .Stream)?
+    }
+    fn send_from(_fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let sent = std.sync.Shared.with_mutex<Printer, u64>(printer) { mut p =>
+            p.full = !p.full
+            if p.got.len() >= p.closes_after {
+                std.u64.MAX
+            } else if p.full {
+                0
+            } else {
+                let count = std.num.min(p.chunk, tx.len() - from)
+                p.got.push_bytes(tx.view_range(from, from + count))
+                count
+            }
+        }
+        if sent == std.u64.MAX { fail std.sys.io(.BrokenPipe, "") }
+        if sent == 0 { fail std.sys.io(.WouldBlock, "") }
+        sent
+    }
+    fn recv_upto(_fd: std.os.Fd, mut into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let now = std.sys.Clock.now() / 1_000_000
+        let got = std.sync.Shared.with_mutex<Printer, Option<str>>(printer) { mut p =>
+            if !p.replies.is_empty() && p.replies[0].0 <= now {
+                (try p.replies.remove(0)).ok().map { move reply => reply.1.clone() }
+            } else if p.closes_at_ms <= now || p.got.len() >= p.closes_after {
+                .Some("")
+            } else {
+                .None
+            }
+        }
+        let .Some(text) = got else { fail std.sys.io(.WouldBlock, "") }
+        into.push_str(text)
+        text.len()
+    }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<Printer, ()>(printer) { mut p => p.ended = true }
+    }
+    ..
+}
+
+/// What one exchange with a fake printer did.
+priv struct Exchanged {
+    answer: Result<Vec<u8>, TransportError>,
+    got: std.bytes.Bytes,
+    ended: bool,
+    took_ms: u64,
+}
+
+priv fn exchange_with(move behaviour: Printer, data: [u8], quiet_ms: u64) -> Exchanged needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    let printer = std.sync.Shared.new_mutex<Printer>(move behaviour)
+    let answer = provide { FakePrinter(printer.share()) } { try exchange("127.0.0.1", 9100, data, quiet_ms) }
+    let took_ms = std.sys.Clock.now() / 1_000_000
+    let seen = std.sync.Shared.with_mutex<Printer, (std.bytes.Bytes, bool)>(printer) { mut p => (p.got.clone(), p.ended) }
+    std.sync.Shared.release_mutex(move printer)
+    Exchanged { answer, got: seen.0, ended: seen.1, took_ms }
+}
+
+test "exchange sends everything in pieces and returns the answer" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Test } {
+        let data: Vec<u8> = [(i % 251).to_u8() for i in 0..25_500]
+        let r = exchange_with(Printer { replies: [(100, "50,"), (900, "00012")] }, data, 1500)
+        assert r.answer == .Ok(b"50,00012")
+        assert r.got.view_of() == data.view_of() && r.ended
+        // The last answer at 0.9 s, 1.5 s of quiet and 1 s for the printer to close.
+        assert r.took_ms >= 3400 && r.took_ms < 3500
+    }
+}
+
+test "exchange stops after the total time when the printer keeps talking" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Test } {
+        let r = exchange_with(Printer { replies: [(i * 400, "x") for i in 0..100] }, "?", 1500)
+        assert r.took_ms >= 6000 && r.took_ms < 6100
+        // Only what arrived within the 5 s counts: one byte every 0.4 s.
+        assert r.answer == .Ok(b"xxxxxxxxxxxxx")
+    }
+}
+
+test "an answer after the quiet time stays out" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Test } {
+        assert exchange_with(Printer { replies: [(0, "A"), (1490, "B"), (3010, "C")] }, "?", 1500).answer == .Ok(b"AB")
+    }
+}
+
+test "a printer that always has more to say cannot outlast the total time" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Test } {
+        let r = exchange_with(Printer { replies: [(0, "x") for _ in 0..10_000] }, "?", 1500)
+        assert r.took_ms >= 6000 && r.took_ms < 6100
+        assert (r.answer?).len() < 1100
+    }
+}
+
+test "exchange stops as soon as the printer closes" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Test } {
+        let r = exchange_with(Printer { replies: [(100, "V1")], closes_at_ms: 200 }, "?", 1500)
+        assert r.answer == .Ok(b"V1") && r.took_ms < 300
+    }
+}
+
+test "sending only does not wait for an answer" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Test } {
+        let r = exchange_with(Printer { closes_at_ms: 20 }, "job", 0)
+        assert r.answer == .Ok([]) && r.got.to_str()? == "job" && r.took_ms < 50
+    }
+}
+
+test "a printer that closes early is an error" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Test } {
+        let data: Vec<u8> = Vec.filled(5000, 0)
+        let r = exchange_with(Printer { closes_after: 2000 }, data, 0)
+        assert r.answer.err() == .Some(TransportError { message: "127.0.0.1:9100 closed the connection after 2000 of 5000 bytes" })
+    }
+}
+
+test "a printer that never reads is an error after the deadline" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Test } {
+        let data: Vec<u8> = Vec.filled(5000, 0)
+        let r = exchange_with(Printer { chunk: 0 }, data, 0)
+        assert r.answer.err() == .Some(TransportError { message: "127.0.0.1:9100 did not accept data in time (0 of 5000 bytes)" })
+        assert r.took_ms > 30_500 && r.took_ms < 30_600
+    }
+}
+
+/// Sends to a listener of this process that never closes, and answers what arrived there.
+priv fn loop_back(host: str, address: std.sys.SocketAddr) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { std.sys.IoError, TransportError, std.Malformed } {
+    let listener = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = exchange(host, std.sys.Net.local_port(listener)?, "~S,FEED\r\n", 0)?
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let got = std.bytes.Bytes.new()
+    while std.sys.Net.recv(peer, mut got)? > 0 {}
+    got.to_str()?
+}
+
+test "real sockets by address and by name, IPv4 and IPv6" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Test } {
+        let v4 = std.sys.SocketAddr.localhost(0)
+        let v6 = std.sys.SocketAddr.localhost_v6(0)
+        assert loop_back("127.0.0.1", v4)? == "~S,FEED\r\n"
+        assert loop_back("::1", v6)? == "~S,FEED\r\n"
+        assert loop_back("[::1]", v6)? == "~S,FEED\r\n"
+        assert loop_back("localhost", v4)? == "~S,FEED\r\n"
+        assert loop_back("localhost", v6)? == "~S,FEED\r\n"
+    }
+}
+
+test "connection errors read like the TypeScript version" {
+    provide { std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Test } {
+        std.sys.DnsTable.set_error("nope.invalid", .NotFound("nope.invalid"))
+        assert (try exchange("nope.invalid", 9100, "", 0)).err() == .Some(TransportError { message: "getaddrinfo ENOTFOUND nope.invalid" })
+        assert (try exchange("", 9100, "", 0)).err() == .Some(TransportError { message: "Expected either \"hostname\" or \"unix\"" })
+        let unused = {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            std.sys.Net.local_port(listener)?
+        }
+        std.sys.DnsTable.set("printer", ["127.0.0.1"])
+        assert (try exchange("printer", unused, "", 0)).err() == .Some(TransportError { message: "Failed to connect" })
+    }
+}

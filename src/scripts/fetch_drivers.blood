@@ -1,0 +1,174 @@
+/// Downloads the Windows driver, GoLabel and the manuals behind docs/reverse-engineering, checks their
+/// SHA-256 and unpacks them. Run
+/// `blood run bp730i.fetch_drivers.main -- [dir] [--ghidra] [--ilspy]`. The default folder is ~/re-bp730i.
+///
+/// Needs `curl`, `7z`, `cabextract` and `msiextract`. `--ghidra` decompiles the four driver modules with
+/// Ghidra headless (`GHIDRA_HOME`), and `--ilspy` the GoLabel assemblies (`ILSPYCMD`, or `ilspycmd` on the PATH).
+namespace bp730i.fetch_drivers
+
+priv struct Download { dir: str, file: str, url: str, sha256: str }
+
+priv fn driver_downloads() -> Vec<Download> {
+    [
+        Download {
+            dir: "dl",
+            file: "Generic_BP_v2023.2.exe",
+            url: "https://download.labelident.com/treiber/labelident/Generic_BP_v2023.2.exe",
+            sha256: "d5508861e08fb748a4791049c90d8b3e5bbf570c8da42b205ae965c9605c8772",
+        },
+        // Current "Etikettensoftware GoLabel" link on https://www.labelident.com/bp730.html.
+        // The older download.labelident.com/.../GoLabel_II_V2.1.2_BP.zip URL returns HTTP 403.
+        Download {
+            dir: "dl-golabel-li",
+            file: "b20a4ffa-22ce-4cba-85d8-4b36048b52b0.zip",
+            url: "https://cdn.labelident.com/downloads/b20a4ffa-22ce-4cba-85d8-4b36048b52b0.zip",
+            sha256: "a08d5b3920fea0640ef885ef2511297dfd0364987beae8aa2ecbf56e780c4067",
+        },
+        Download {
+            dir: "dl",
+            file: "51fc1237-b213-4040-84df-1a2f28b02fb2.pdf",
+            url: "https://cdn.labelident.com/downloads/51fc1237-b213-4040-84df-1a2f28b02fb2.pdf",
+            sha256: "9008243491091d1679d2aa6c312ced01e4731f9fafd2a6ffe8907c493ea22522",
+        },
+        Download {
+            dir: "dl",
+            file: "labelident_bp730_bp730i_datasheet_en.pdf",
+            url: "https://cdn.labelident.com/media/productattach/l/a/labelident_bp730_bp730i_datasheet_en.pdf",
+            sha256: "fe5f181da958c62e6ff548a9a46f48f82b7146a80ba0d7e05f1000ae28dc7602",
+        },
+        // EZPL Programmer's Manual Rev. O.4 on a Godex distributor site.
+        Download {
+            dir: "dl-ezpl",
+            file: "EZPL_O.4_EN.pdf",
+            url: "https://godex.com.ua/components/com_jshopping/files/demo_products/EZPL_O.4_EN.pdf",
+            sha256: "31d243c21311f98b30efa6b035903f282f0db68680df5e288dc2971a236ec90c",
+        },
+        // RT730i user manual (German), linked from the support PDF.
+        Download {
+            dir: "dl-rt730i-manual",
+            file: "NeNyR89wscbEmWS0s6VG1g.preview",
+            url: "https://godex.s3-accelerate.amazonaws.com/NeNyR89wscbEmWS0s6VG1g.preview?v01",
+            sha256: "f9dcfaa4f076431e238096c9d6e6a0ce80cd276060b3b29ca5a06daead2d071d",
+        },
+    ]
+}
+
+/// A step that stops the program: a failed download, a wrong checksum or a missing tool.
+@derive(Eq, Show)
+pub struct FetchError { message: str }
+
+/// Runs `argv` with the caller's stderr and drops its stdout.
+priv fn run_tool(argv: Vec<str>) needs { std.sys.Process } fails { FetchError } {
+    let cmd = std.sys.command(argv[0])
+    for a in argv[1..] { cmd.args.push(a.clone()) }
+    cmd.stdout = .Null
+    cmd.stderr = .Inherit
+    let output = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => fail FetchError { message: "Cannot run ${argv[0]}. Is it installed?" },
+    }
+    if output.status != .Code(0) { fail FetchError { message: "${std.text.join(argv, " ")} failed" } }
+}
+
+priv fn fetch_checked(root: str, d: Download) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { FetchError, std.sys.IoError } {
+    let folder = "$root/${d.dir}"
+    let path = "$folder/${d.file}"
+    if !std.sys.Fs.exists(path)? {
+        std.sys.Stdio.write_out("download ${d.url}\n")?
+        std.sys.Fs.make_dir_all(folder)?
+        // An interrupted download must not look like the finished file on the next run.
+        run_tool(["curl", "-fsSL", "--proto", "=https", "-o", "$path.part", d.url.clone()])?
+        std.sys.Fs.rename("$path.part", path)?
+    }
+    let hash = std.enc.hex_32(std.crypto.sha256(std.sys.Fs.read(path)?))
+    if hash != d.sha256 { fail FetchError { message: "$path: SHA-256 $hash, expected ${d.sha256}" } }
+}
+
+/// Every file below `folder` whose name ends in `suffix`, as paths relative to `folder`.
+priv fn files_below(folder: str, suffix: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: Vec<str> = []
+    let pending: Vec<str> = [""]
+    while (try pending.pop()).ok() is .Some(below) {
+        for entry in std.sys.Fs.list("$folder/$below")? {
+            let path = "$below${entry.name}"
+            if entry.kind is .Dir { pending.push("$path/") } else if path.ends_with(suffix) { found.push(path.clone()) }
+        }
+    }
+    found.sort()
+    found
+}
+
+/// The last part of `path` without `suffix`.
+priv fn stem_of(path: str, suffix: str) -> str {
+    let parts = path.split("/")
+    let name = parts[parts.len() - 1].clone()
+    if name.ends_with(suffix) { name[..name.len() - suffix.len()].clone() } else { name }
+}
+
+priv fn unpack(root: str) needs { std.sys.Fs, std.sys.Process } fails { FetchError, std.sys.IoError } {
+    let downloads = driver_downloads()
+    let exe = "$root/drv/exe"
+    run_tool(["7z", "x", "-y", "-o$exe", "$root/${downloads[0].dir}/${downloads[0].file}"])?
+    for cab in files_below("$exe/x64", ".cab")? {
+        run_tool(["cabextract", "-q", "-d", "$root/drv/cab/${stem_of(cab, ".cab")}", "$exe/x64/$cab"])?
+    }
+    for ddz in files_below(exe, ".ddz")? {
+        run_tool(["7z", "x", "-y", "-o$root/drv/ddz/${stem_of(ddz, ".ddz")}", "$exe/$ddz"])?
+    }
+    run_tool(["7z", "x", "-y", "-o$root/golabel/zip", "$root/${downloads[1].dir}/${downloads[1].file}"])?
+    std.sys.Fs.make_dir_all("$root/golabel/msi")?
+    run_tool(["msiextract", "-C", "$root/golabel/msi", "$root/golabel/zip/Setup.msi"])?
+}
+
+priv fn decompile_golabel(root: str) needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { FetchError, std.sys.IoError } {
+    let ilspy = std.sys.Env.var("ILSPYCMD") ?? "ilspycmd"
+    for assembly in ["GoLabel.exe", "QLabelSDK.dll", "QlabelDlg.dll", "GlobalInfo.dll", "WiFiTool.exe", "LibBLE.dll"] {
+        std.sys.Stdio.write_out("decompile $assembly\n")?
+        let name = assembly[..assembly.len() - 4]
+        run_tool([ilspy.clone(), "-p", "-o", "$root/golabel/decomp/$name", "$root/golabel/msi/$assembly"])?
+    }
+}
+
+priv const GHIDRA_SCRIPTS: str = "tools/re/ghidra"
+
+priv fn decompile_driver(root: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { FetchError, std.sys.IoError } {
+    let .Some(ghidra) = std.sys.Env.var("GHIDRA_HOME") else {
+        fail FetchError { message: "Set GHIDRA_HOME to the unpacked Ghidra directory." }
+    }
+    if !std.sys.Fs.exists(GHIDRA_SCRIPTS)? { fail FetchError { message: "$GHIDRA_SCRIPTS not found. Run this in the project folder." } }
+    std.sys.Fs.make_dir_all("$root/work/decomp")?
+    std.sys.Fs.make_dir_all("$root/work/ghidra_proj")?
+    for module in [
+        "xg#gdx_2023.4.1.0/Seagull_PrintModule_GDX.dll",
+        "xg#gdx_2023.4.1.0/Seagull_ConfigModule_GDX.dll",
+        "xg#zpl_2023.4.1.0/Seagull_PrintModule_ZPL.dll",
+        "xg#zpl_2023.4.1.0/Seagull_ConfigModule_ZPL.dll",
+    ] {
+        std.sys.Stdio.write_out("decompile $module\n")?
+        run_tool([
+            "$ghidra/support/analyzeHeadless", "$root/work/ghidra_proj", "bp730i",
+            "-import", "$root/drv/cab/$module", "-overwrite",
+            "-scriptPath", GHIDRA_SCRIPTS,
+            "-postScript", "DecompAll.java", "$root/work/decomp/${stem_of(module, ".dll")}.c",
+        ])?
+    }
+}
+
+priv fn fetch(args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { FetchError, std.sys.IoError } {
+    let root = "${std.sys.Env.var("HOME") ?? "."}/re-bp730i"
+    for a in args { if !a.starts_with("--") { root = a.clone(); break } }
+    for d in driver_downloads() { fetch_checked(root, d)? }
+    unpack(root)?
+    std.sys.Stdio.write_out("Unpacked to $root/drv and $root/golabel\n")?
+    if args.contains("--ilspy") { decompile_golabel(root)? }
+    if args.contains("--ghidra") { decompile_driver(root)? }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try {
+        fetch(std.os.args())?
+        0
+    } catch {
+        FetchError { message } => { std.sys.Stdio.eprintln(message); 1 },
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("Cannot read or write $path"); 1 },
+    }
+}

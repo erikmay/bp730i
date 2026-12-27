@@ -94,7 +94,7 @@ The first-pass notes ([ezpl-driver.md](ezpl-driver.md), [zpl-driver.md](zpl-driv
 | Feature | Commands | Source | Decision | Reason |
 |---|---|---|---|---|
 | Printer fonts and TrueType text | `A`, `AT`, `V`, `AZ`; `~H,TTF`, `~J`, `~C`, `~F` downloads; `^XSET,CODEPAGE`, `^XSET,UNICODE` | GDX 1.4; GL 3.3, 3.7; M p.89-91 | **Left out** | The PDF already contains the text. |
-| Native barcodes | 1D `B…` (Code 128 `Q`, GS1-128 `BU`, EAN/UPC, Code 39 ...), QR `W`, DataMatrix `XRB`, PDF417 `P`, MaxiCode `M`, Aztec `Z`, GS1 DataBar `B5n` | GDX 1.5; GL 3.4; M p.92-126 | **Left out** | Carrier PDFs already contain the barcodes. Using native barcodes would mean parsing and re-laying out the PDF. At 300 dpi, `--scale none` or an unscaled 100 x 150 mm page keeps module widths exact (the 1 % rule in `raster.ts`). Revisit only for self-designed product labels with tight barcode grades. |
+| Native barcodes | 1D `B…` (Code 128 `Q`, GS1-128 `BU`, EAN/UPC, Code 39 ...), QR `W`, DataMatrix `XRB`, PDF417 `P`, MaxiCode `M`, Aztec `Z`, GS1 DataBar `B5n` | GDX 1.5; GL 3.4; M p.92-126 | **Left out** | Carrier PDFs already contain the barcodes. Using native barcodes would mean parsing and re-laying out the PDF. At 300 dpi, `--scale none` or an unscaled 100 x 150 mm page keeps module widths exact (the 1 % rule in `raster.blood`). Revisit only for self-designed product labels with tight barcode grades. |
 | Lines, boxes | `Lo`, `Le`, `Ls`, `R`, `H` | GDX 1.6; GL 3.5; M p.106-114 | **Left out** | Part of the bitmap. |
 
 ## Stored formats, variables, counters, clock

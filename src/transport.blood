@@ -1,0 +1,305 @@
+/// Ways to deliver a job: a CUPS queue, a TCP connection or a file.
+namespace bp730i
+
+pub const DEFAULT_QUEUE: str = "BP730i_RAW"
+pub const DEFAULT_TCP_PORT: u16 = 9100
+
+/// The generic PPD shipped with macOS. With `-o raw` CUPS passes the job bytes through unchanged.
+pub const MACOS_GENERIC_PPD: str = "/System/Library/Frameworks/ApplicationServices.framework/Versions/A/Frameworks/PrintCore.framework/Versions/A/Resources/Generic.ppd"
+
+priv const NS_PER_MS: u64 = 1_000_000
+
+/// Where a job goes.
+@derive(Eq, Show)
+pub enum Transport {
+    Cups { queue: str },
+    Tcp { host: str, port: u16 },
+    /// `-` is standard output.
+    File { path: str },
+}
+
+/// The target as messages show it.
+pub fn Transport.describe(t: Transport) -> str {
+    match t {
+        .Cups { queue } => "CUPS queue $queue",
+        .Tcp { host, port } => "tcp://$host:$port",
+        .File { path } => if path == "-" { "stdout" } else { "file $path" },
+    }
+}
+
+/// Delivers `data` to `t`. CUPS shows `title` as the job name.
+pub fn send(t: Transport, data: [u8], title: str = "bp730i") needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock } fails { TransportError } {
+    match t {
+        .Cups { queue } => {
+            let printed = run_with_input(lp_command(queue, title), data)?
+            if printed.code != 0 {
+                fail TransportError { message: "lp failed (${printed.code}): ${js_trim(printed.stderr)}. Run \"bp730i setup\" to create the queue." }
+            }
+        },
+        .Tcp { host, port } => {
+            let _ = exchange(host, port, data, 0)?
+        },
+        .File { path } => write_output(path, data)?,
+    }
+}
+
+/// The error text for a failed system call, in the form of the TypeScript version (`ENOENT: no such file or directory, open 'x'`).
+pub fn system_error(e: std.sys.IoError, call: str) -> TransportError {
+    let text = match e.kind {
+        .NotFound => "ENOENT: no such file or directory",
+        .Denied => "EACCES: permission denied",
+        .NotPermitted => "EPERM: operation not permitted",
+        .Exists => "EEXIST: file already exists",
+        .NotDir => "ENOTDIR: not a directory",
+        .IsDir => "EISDIR: illegal operation on a directory",
+        .Invalid => "EINVAL: invalid argument",
+        .BrokenPipe => "EPIPE: broken pipe",
+        .Other { code } if code == std.os.ENAMETOOLONG => "ENAMETOOLONG: name too long",
+        .Other { code } if code == std.os.ENOSPC => "ENOSPC: no space left on device",
+        .Other { code } if code == std.os.EROFS => "EROFS: read-only file system",
+        .Other { code } if code == std.os.EFBIG => "EFBIG: file too large",
+        kind => kind.message(),
+    }
+    let target = if e.path.is_empty() || e.path == "<stdin>" || e.path == "<stdout>" { "" } else { " '${e.path}'" }
+    TransportError { message: "$text, $call$target" }
+}
+
+priv fn write_output(path: str, data: [u8]) needs { std.sys.Fs, std.sys.Stdio } fails { TransportError } {
+    if path == "-" {
+        try { std.sys.Stdio.write_out_no_sigpipe(data)? } catch { e => fail system_error(e, "write") }
+    } else {
+        write_file(path, data)?
+    }
+}
+
+/// Writes a file in place and creates missing parent directories.
+pub fn write_file(path: str, data: [u8]) needs { std.sys.Fs } fails { TransportError } {
+    let fd = try { open_for_writing(path)? } catch { e => fail system_error(e, "open") }
+    defer std.sys.Fs.close_quiet(move fd)
+    try { std.sys.Fs.write_all(fd, data)? } catch { std.sys.IoError { kind, .. } => fail system_error(std.sys.io(kind, ""), "write") }
+}
+
+priv fn open_for_writing(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    match try std.sys.Fs.open(path, .Truncate) {
+        .Ok(fd) => fd,
+        .Err(e) => {
+            if !(e.kind is .NotFound) { fail e }
+            if (try std.sys.Fs.make_dir_all(std.path.parent(path) ?? "")).is_err() { fail e }
+            std.sys.Fs.open(path, .Truncate)?
+        },
+    }
+}
+
+/// What a finished program left behind.
+priv struct ProgramResult {
+    /// The exit code, or 128 plus the signal number.
+    code: u64,
+    stdout: str,
+    stderr: str,
+}
+
+priv fn exit_code(status: std.sys.Exit) -> u64 {
+    match status {
+        .Code { code } => code.to_u64(),
+        .Signal { number } => 128 + number.to_u64(),
+        .Unknown => 255,
+    }
+}
+
+priv fn program_error(e: std.sys.IoError, program: str) -> TransportError {
+    if e.kind is .NotFound {
+        TransportError { message: "Executable not found in $$PATH: \"$program\"" }
+    } else {
+        TransportError { message: "Cannot run $program: ${e.kind.message()}" }
+    }
+}
+
+priv fn lp_command(queue: str, title: str) -> Vec<str> {
+    ["lp", "-d", queue.clone(), "-o", "raw", "-t", title.clone()]
+}
+
+/// Runs `argv` with `input` on its stdin. A program that exits without reading all of it is judged by its exit code alone.
+priv fn run_with_input(argv: Vec<str>, input: [u8]) -> ProgramResult needs { std.sys.Process } fails { TransportError } {
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    try {
+        let child = std.sys.spawn_io(std.sys.argv_command(argv), options)?
+        match try child.write_all(input) {
+            .Err(e) if !(e.kind is .BrokenPipe) => {
+                std.sys.IoChild.abort(move child)
+                fail e
+            },
+            _ => {},
+        }
+        let out = std.sys.IoChild.close(move child)?
+        ProgramResult { code: exit_code(out.status), stdout: out.stdout, stderr: out.stderr }
+    } catch { e => fail program_error(e, argv[0]) }
+}
+
+/// Runs `argv` with the terminal's stdout and stderr and returns its exit code.
+pub fn run_inherited(argv: Vec<str>) -> u64 needs { std.sys.Process } fails { TransportError } {
+    let words: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str(word)) for word in argv]
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    try { exit_code(std.sys.run_raw_inherit(std.sys.RawCommand.new(move words), options)?) } catch { e => fail program_error(e, argv[0]) }
+}
+
+/// Sends data over TCP and collects what the printer answers until it has been quiet for `quiet_ms`.
+/// With `quiet_ms` 0 it only sends.
+pub fn exchange(host: str, port: u16, data: [u8], quiet_ms: u64, total_ms: u64 = 5000) -> Vec<u8> needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { TransportError } {
+    let fd = connect(host, port)?
+    defer std.sys.Net.close_quiet(move fd)
+    let answer = std.bytes.Bytes.new()
+    let open = send_all(fd, "$host:$port", data, std.num.max(total_ms, 30_000 + data.len() / 10), mut answer)?
+    if quiet_ms > 0 {
+        let start = std.sys.Clock.now()
+        let last_data = start
+        while open && ms_since(start) < total_ms && ms_since(last_data) < quiet_ms {
+            let before = answer.len()
+            open = receive(fd, mut answer)
+            if answer.len() > before { last_data = std.sys.Clock.now() }
+            // The deadlines are checked between this and the next read, so a late byte stays out.
+            if open { std.sys.Clock.sleep(std.time.millis(5)) }
+        }
+    }
+    // The printer reads everything queued, then sees the end. Closing with unread input would reset
+    // the connection and drop queued data, so read until the printer closes too, for up to a second.
+    if (try std.sys.Net.shutdown_write(fd)).is_err() { open = false }
+    let closing = std.sys.Clock.now()
+    let late = std.bytes.Bytes.new()
+    while open && ms_since(closing) < 1000 {
+        late.clear()
+        open = receive(fd, mut late)
+        if open { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+    answer.into_vec()
+}
+
+priv fn ms_since(start: u64) -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - start) / NS_PER_MS
+}
+
+/// Writes all of `data` within `limit_ms`. Answers whether the connection is still open.
+priv fn send_all(fd: std.os.Fd, peer: str, data: [u8], limit_ms: u64, mut answer: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Clock } fails { TransportError } {
+    let size = data.len()
+    let queued = std.bytes.Bytes.with_capacity(size)
+    queued.push_bytes(data)
+    let start = std.sys.Clock.now()
+    let open = true
+    let offset: u64 = 0
+    while offset < size {
+        if !open {
+            fail TransportError { message: "$peer closed the connection after $offset of $size bytes" }
+        }
+        if ms_since(start) > limit_ms {
+            fail TransportError { message: "$peer did not accept data in time ($offset of $size bytes)" }
+        }
+        match try std.sys.Net.send_from(fd, queued, offset) {
+            .Ok(sent) => { offset += sent },
+            .Err(e) if e.kind is .WouldBlock => {
+                std.sys.Clock.sleep(std.time.millis(1))
+                open = receive(fd, mut answer)
+            },
+            .Err(_) => { open = false },
+        }
+    }
+    open
+}
+
+/// Appends what has arrived to `into` and answers whether the connection is still open.
+/// It reads once, so a peer that never stops sending cannot keep the caller from its deadlines.
+priv fn receive(fd: std.os.Fd, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    match try std.sys.Net.recv_upto(fd, mut into, 65_536) {
+        .Ok(count) => count > 0,
+        .Err(e) => e.kind is .WouldBlock,
+    }
+}
+
+/// Longest wait for one address of a host that has more of them.
+priv const NEXT_ADDRESS_AFTER_S: i64 = 3
+
+/// Connects to the first address of `host` that answers. The socket is non-blocking.
+priv fn connect(host: str, port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { TransportError } {
+    if host.is_empty() { fail TransportError { message: "Expected either \"hostname\" or \"unix\"" } }
+    let name = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+    let addresses = resolve(name, port)?
+    for i in 0..addresses.len() {
+        let wait: Option<std.os.Timespec> = if i + 1 < addresses.len() {
+            .Some(std.os.Timespec { sec: NEXT_ADDRESS_AFTER_S, nsec: 0 })
+        } else {
+            .None
+        }
+        match try std.sys.Net.connect(addresses[i], wait) {
+            .Ok(fd) => {
+                if (try std.sys.Net.set_nonblocking(fd, true)).is_ok() { return fd }
+                std.sys.Net.close_quiet(move fd)
+            },
+            .Err(_) => {},
+        }
+    }
+    fail TransportError { message: "Failed to connect" }
+}
+
+priv fn resolve(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { TransportError } {
+    try {
+        std.sys.SocketAddr.from_dns(std.sys.Dns.resolve(host)?, port)?
+    } catch {
+        std.sys.DnsError.TemporaryFailure { .. } => fail TransportError { message: "getaddrinfo EAI_AGAIN $host" },
+        std.sys.DnsError.ServerFailure { .. } => fail TransportError { message: "getaddrinfo EAI_FAIL $host" },
+        std.sys.DnsError.OutOfMemory { .. } => fail TransportError { message: "getaddrinfo EAI_MEMORY $host" },
+        std.sys.DnsError.NotFound { .. } | std.sys.DnsError.InvalidHost { .. } | std.sys.DnsError.Platform { .. } => fail TransportError { message: "getaddrinfo ENOTFOUND $host" },
+        std.Malformed { .. } => fail TransportError { message: "Failed to connect" },
+    }
+}
+
+/// The CUPS queue to create.
+pub struct QueueSetup {
+    pub queue: str,
+    /// Device URI. When missing, the first USB device that `lpinfo -v` reports with "BP730" in its URI.
+    pub uri: Option<str>,
+    pub ppd: str,
+}
+
+/// Commands that create (or update) the raw CUPS queue. Running them twice gives the same result.
+pub fn queue_setup_commands(setup: QueueSetup) -> Vec<Vec<str>> needs { std.sys.Process } fails { TransportError } {
+    let uri = match setup.uri {
+        .Some(given) => given.clone(),
+        .None => find_usb_uri()?,
+    }
+    let queue = setup.queue
+    [
+        ["lpadmin", "-p", queue.clone(), "-E", "-v", uri, "-P", setup.ppd.clone(), "-D", "Labelident BP730i (raw)"],
+        ["cupsenable", queue.clone()],
+        ["cupsaccept", queue.clone()],
+    ]
+}
+
+priv fn find_usb_uri() -> str needs { std.sys.Process } fails { TransportError } {
+    let cmd = std.sys.command("lpinfo")
+    std.sys.arg(mut cmd, "-v")
+    let out = try { std.sys.Process.run_status(cmd)? } catch { e => fail program_error(e, "lpinfo") }
+    if exit_code(out.status) != 0 {
+        fail TransportError { message: "lpinfo -v failed. Pass the device URI with --uri." }
+    }
+    usb_uri_in(out.stdout) ?? fail TransportError { message: "No BP730i USB device found by lpinfo -v. Connect and power on the printer, or pass --uri." }
+}
+
+/// The first USB printer with "BP730" in its URI, from the output of `lpinfo -v`.
+priv fn usb_uri_in(listing: str) -> Option<str> {
+    for line in listing.lines() {
+        let words = line.split_whitespace()
+        if words.len() < 2 { continue }
+        if words[1].starts_with("usb:") && std.text.ascii_upper_str(words[1]).contains("BP730") { return .Some(words[1].clone()) }
+    }
+    .None
+}

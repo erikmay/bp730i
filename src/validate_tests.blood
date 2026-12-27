@@ -1,0 +1,183 @@
+/// Tests for settings validation, error messages, limit formatting, and JS number formatting.
+namespace bp730i
+
+priv fn validate_t_err(s: PrintSettings, copies: f64) -> Option<str> {
+    let r = try validate_settings(s, copies)
+    match r {
+        .Ok(_) => .None,
+        .Err(SettingsError { message }) => .Some(message),
+    }
+}
+
+test "validate_settings accepts empty settings and all exact boundaries" {
+    assert validate_t_err(PrintSettings {}, 1.0) is .None
+    assert validate_t_err(PrintSettings {}, 9999.0) is .None
+
+    assert validate_t_err(PrintSettings {
+        width_mm: .Some(4.0),
+        length_mm: .Some(3.0),
+        darkness: .Some(0.0),
+        speed_ips: .Some(2.0),
+        stop_position_mm: .Some(0.0),
+        home_x_mm: .Some(0.0),
+        home_y_mm: .Some(-dots_to_mm(100.0)),
+        sensing: .Some(.Gap { gap_mm: 0.0 }),
+        post_print: .Some(.Cut { every: 1.0 }),
+    }, 1.0) is .None
+
+    assert validate_t_err(PrintSettings {
+        width_mm: .Some(106.0),
+        length_mm: .Some(762.0),
+        darkness: .Some(19.0),
+        speed_ips: .Some(5.0),
+        stop_position_mm: .Some(40.0),
+        home_x_mm: .Some(dots_to_mm(399.0)),
+        home_y_mm: .Some(dots_to_mm(100.0)),
+        sensing: .Some(.Gap { gap_mm: 30.0 }),
+        post_print: .Some(.Cut { every: 32767.0 }),
+    }, 9999.0) is .None
+
+    assert validate_t_err(PrintSettings {
+        sensing: .Some(.BlackMark { mark_mm: 30.0, offset_mm: -30.0 }),
+    }, 1.0) is .None
+
+    assert validate_t_err(PrintSettings {
+        sensing: .Some(.BlackMark { mark_mm: 0.0, offset_mm: 30.0 }),
+    }, 1.0) is .None
+
+    assert validate_t_err(PrintSettings {
+        sensing: .Some(.Continuous { feed_mm: 0.0 }),
+    }, 1.0) is .None
+
+    assert validate_t_err(PrintSettings {
+        sensing: .Some(.Continuous { feed_mm: 100.0 }),
+    }, 1.0) is .None
+}
+
+test "validate_settings rejects just outside every limit with exact error text" {
+    assert validate_t_err(PrintSettings { width_mm: .Some(3.999) }, 1.0) ==
+        .Some("Invalid settings:\n  widthMm must be between 4 and 106, got 3.999")
+    assert validate_t_err(PrintSettings { width_mm: .Some(106.001) }, 1.0) ==
+        .Some("Invalid settings:\n  widthMm must be between 4 and 106, got 106.001")
+
+    assert validate_t_err(PrintSettings { length_mm: .Some(2.99) }, 1.0) ==
+        .Some("Invalid settings:\n  lengthMm must be between 3 and 762, got 2.99")
+    assert validate_t_err(PrintSettings { length_mm: .Some(762.1) }, 1.0) ==
+        .Some("Invalid settings:\n  lengthMm must be between 3 and 762, got 762.1")
+
+    assert validate_t_err(PrintSettings { darkness: .Some(-1.0) }, 1.0) ==
+        .Some("Invalid settings:\n  darkness must be an integer between 0 and 19, got -1")
+    assert validate_t_err(PrintSettings { darkness: .Some(20.0) }, 1.0) ==
+        .Some("Invalid settings:\n  darkness must be an integer between 0 and 19, got 20")
+    assert validate_t_err(PrintSettings { darkness: .Some(5.5) }, 1.0) ==
+        .Some("Invalid settings:\n  darkness must be an integer between 0 and 19, got 5.5")
+
+    assert validate_t_err(PrintSettings { speed_ips: .Some(1.0) }, 1.0) ==
+        .Some("Invalid settings:\n  speedIps must be an integer between 2 and 5, got 1")
+    assert validate_t_err(PrintSettings { speed_ips: .Some(3.5) }, 1.0) ==
+        .Some("Invalid settings:\n  speedIps must be an integer between 2 and 5, got 3.5")
+
+    assert validate_t_err(PrintSettings { stop_position_mm: .Some(-0.1) }, 1.0) ==
+        .Some("Invalid settings:\n  stopPositionMm must be between 0 and 40, got -0.1")
+    assert validate_t_err(PrintSettings { stop_position_mm: .Some(40.1) }, 1.0) ==
+        .Some("Invalid settings:\n  stopPositionMm must be between 0 and 40, got 40.1")
+
+    assert validate_t_err(PrintSettings { home_x_mm: .Some(-0.01) }, 1.0) ==
+        .Some("Invalid settings:\n  homeXMm must be between 0 and 33.78, got -0.01")
+    assert validate_t_err(PrintSettings { home_x_mm: .Some(33.79) }, 1.0) ==
+        .Some("Invalid settings:\n  homeXMm must be between 0 and 33.78, got 33.79")
+
+    assert validate_t_err(PrintSettings { home_y_mm: .Some(-8.47) }, 1.0) ==
+        .Some("Invalid settings:\n  homeYMm must be between -8.47 and 8.47, got -8.47")
+    assert validate_t_err(PrintSettings { home_y_mm: .Some(8.47) }, 1.0) ==
+        .Some("Invalid settings:\n  homeYMm must be between -8.47 and 8.47, got 8.47")
+
+    assert validate_t_err(PrintSettings {}, 0.0) ==
+        .Some("Invalid settings:\n  copies must be an integer between 1 and 9999, got 0")
+    assert validate_t_err(PrintSettings {}, 10000.0) ==
+        .Some("Invalid settings:\n  copies must be an integer between 1 and 9999, got 10000")
+    assert validate_t_err(PrintSettings {}, 1.5) ==
+        .Some("Invalid settings:\n  copies must be an integer between 1 and 9999, got 1.5")
+
+    assert validate_t_err(PrintSettings { sensing: .Some(.Gap { gap_mm: -0.1 }) }, 1.0) ==
+        .Some("Invalid settings:\n  gapMm must be between 0 and 30, got -0.1")
+    assert validate_t_err(PrintSettings { sensing: .Some(.Gap { gap_mm: 30.1 }) }, 1.0) ==
+        .Some("Invalid settings:\n  gapMm must be between 0 and 30, got 30.1")
+
+    assert validate_t_err(PrintSettings {
+        sensing: .Some(.BlackMark { mark_mm: 31.0, offset_mm: 30.5 }),
+    }, 1.0) == .Some("Invalid settings:\n  gapMm must be between 0 and 30, got 31\n  markOffsetMm must be between -30 and 30, got 30.5")
+
+    assert validate_t_err(PrintSettings {
+        sensing: .Some(.Continuous { feed_mm: 100.1 }),
+    }, 1.0) == .Some("Invalid settings:\n  feedMm must be between 0 and 100, got 100.1")
+
+    assert validate_t_err(PrintSettings {
+        post_print: .Some(.Cut { every: 0.0 }),
+    }, 1.0) == .Some("Invalid settings:\n  cutEvery must be an integer between 1 and 32767, got 0")
+    assert validate_t_err(PrintSettings {
+        post_print: .Some(.Cut { every: 2.5 }),
+    }, 1.0) == .Some("Invalid settings:\n  cutEvery must be an integer between 1 and 32767, got 2.5")
+    assert validate_t_err(PrintSettings {
+        post_print: .Some(.Cut { every: 32768.0 }),
+    }, 1.0) == .Some("Invalid settings:\n  cutEvery must be an integer between 1 and 32767, got 32768")
+}
+
+test "validate_settings formats special JS numbers and preserves error order" {
+    let specials = PrintSettings {
+        width_mm: .Some(1e21),
+        length_mm: .Some(0.0 / 0.0),
+        darkness: .Some(1.0 / 0.0),
+        speed_ips: .Some(-1.0 / 0.0),
+        stop_position_mm: .Some(-0.0),
+        home_x_mm: .Some(-1e-6),
+        home_y_mm: .Some(1e-7),
+        sensing: .Some(.BlackMark { mark_mm: 1e20, offset_mm: 100.0 }),
+        post_print: .Some(.Cut { every: 0.1 }),
+    }
+    let want_specials = "Invalid settings:\n  widthMm must be between 4 and 106, got 1e+21\n  lengthMm must be between 3 and 762, got NaN\n  darkness must be an integer between 0 and 19, got Infinity\n  speedIps must be an integer between 2 and 5, got -Infinity\n  homeXMm must be between 0 and 33.78, got -0.000001\n  copies must be an integer between 1 and 9999, got 0\n  gapMm must be between 0 and 30, got 100000000000000000000\n  markOffsetMm must be between -30 and 30, got 100\n  cutEvery must be an integer between 1 and 32767, got 0.1"
+    assert validate_t_err(specials, 0.0) == .Some(want_specials)
+
+    // Negative zero out of range formats as "0", 1e-7 out of range formats as "1e-7"
+    assert validate_t_err(PrintSettings { width_mm: .Some(-0.0), home_x_mm: .Some(-1e-7) }, 1.0) ==
+        .Some("Invalid settings:\n  widthMm must be between 4 and 106, got 0\n  homeXMm must be between 0 and 33.78, got -1e-7")
+
+    // Exact field order across every check
+    let all_bad = PrintSettings {
+        width_mm: .Some(1.0),
+        length_mm: .Some(1.0),
+        darkness: .Some(99.0),
+        speed_ips: .Some(99.0),
+        stop_position_mm: .Some(99.0),
+        home_x_mm: .Some(99.0),
+        home_y_mm: .Some(99.0),
+        sensing: .Some(.BlackMark { mark_mm: 99.0, offset_mm: 99.0 }),
+        post_print: .Some(.Cut { every: 0.0 }),
+    }
+    let want_order = "Invalid settings:\n  widthMm must be between 4 and 106, got 1\n  lengthMm must be between 3 and 762, got 1\n  darkness must be an integer between 0 and 19, got 99\n  speedIps must be an integer between 2 and 5, got 99\n  stopPositionMm must be between 0 and 40, got 99\n  homeXMm must be between 0 and 33.78, got 99\n  homeYMm must be between -8.47 and 8.47, got 99\n  copies must be an integer between 1 and 9999, got 0\n  gapMm must be between 0 and 30, got 99\n  markOffsetMm must be between -30 and 30, got 99\n  cutEvery must be an integer between 1 and 32767, got 0"
+    assert validate_t_err(all_bad, 0.0) == .Some(want_order)
+}
+
+test "validate_js_format_f64 covers scientific and plain threshold edges" {
+    assert validate_js_format_f64(100.0) == "100"
+    assert validate_js_format_f64(0.1) == "0.1"
+    assert validate_js_format_f64(-0.0) == "0"
+    assert validate_js_format_f64(0.0 / 0.0) == "NaN"
+    assert validate_js_format_f64(1.0 / 0.0) == "Infinity"
+    assert validate_js_format_f64(-1.0 / 0.0) == "-Infinity"
+    assert validate_js_format_f64(1e-5) == "0.00001"
+    assert validate_js_format_f64(1e-6) == "0.000001"
+    assert validate_js_format_f64(1e-7) == "1e-7"
+    assert validate_js_format_f64(0.00000123) == "0.00000123"
+    assert validate_js_format_f64(0.000000123) == "1.23e-7"
+    assert validate_js_format_f64(0.1 + 0.2) == "0.30000000000000004"
+    assert validate_js_format_f64(1e16) == "10000000000000000"
+    assert validate_js_format_f64(1e20) == "100000000000000000000"
+    assert validate_js_format_f64(9.999999999999999e20) == "999999999999999900000"
+    assert validate_js_format_f64(1e21) == "1e+21"
+    assert validate_js_format_f64(1.23e21) == "1.23e+21"
+    assert validate_js_format_f64(-1.25e-7) == "-1.25e-7"
+    assert validate_js_format_f64(std.f64.from_bits(0x7fef_ffff_ffff_ffff)) == "1.7976931348623157e+308"
+    assert validate_js_format_f64(std.f64.from_bits(0x0000_0000_0000_0001)) == "5e-324"
+    assert validate_js_format_f64(std.f64.from_bits(0x0010_0000_0000_0000)) == "2.2250738585072014e-308"
+}

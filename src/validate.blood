@@ -1,0 +1,181 @@
+/// Range and integer validation for `PrintSettings` and copy count.
+///
+/// Accepted ranges. Sources: GoLabel PrinterModel.xml <PrinterModel ID="BP730i"> (darkness 0-19,
+/// speed 2-5, width 4-106 mm, height 3-762 mm), driver Model.d [Godex_RT730i], EZPL ^R/~Q limits.
+namespace bp730i
+
+priv const WIDTH_MM_MIN: f64 = 4.0
+priv const WIDTH_MM_MAX: f64 = 106.0
+priv const LENGTH_MM_MIN: f64 = 3.0
+priv const LENGTH_MM_MAX: f64 = 762.0
+priv const GAP_MM_MIN: f64 = 0.0
+priv const GAP_MM_MAX: f64 = 30.0
+priv const MARK_OFFSET_MM_MIN: f64 = -30.0
+priv const MARK_OFFSET_MM_MAX: f64 = 30.0
+priv const FEED_MM_MIN: f64 = 0.0
+priv const FEED_MM_MAX: f64 = 100.0
+priv const DARKNESS_MIN: f64 = 0.0
+priv const DARKNESS_MAX: f64 = 19.0
+priv const SPEED_IPS_MIN: f64 = 2.0
+priv const SPEED_IPS_MAX: f64 = 5.0
+priv const STOP_POSITION_MM_MIN: f64 = 0.0
+priv const STOP_POSITION_MM_MAX: f64 = 40.0
+priv const CUT_EVERY_MIN: f64 = 1.0
+priv const CUT_EVERY_MAX: f64 = 32767.0
+priv const COPIES_MIN: f64 = 1.0
+priv const COPIES_MAX: f64 = 9999.0
+
+/// Formats `x` with at most two decimal places.
+priv fn validate_fmt_limit(x: f64) -> str {
+    let out: str = ""
+    std.text.push_f64_trimmed(mut out, x, 2)
+    out
+}
+
+/// Formats `x` matching ECMA-262 `Number.prototype.toString()` (base 10): `NaN`, `Infinity`,
+/// `-Infinity`, `0` for `-0.0`, plain decimal for `-5 <= point <= 21`, else `e+N`/`e-N`.
+priv fn validate_js_format_f64(x: f64) -> str {
+    if x.is_nan() { return "NaN" }
+    if x == 0.0 { return "0" }
+    if x.is_infinite() {
+        return if x < 0.0 { "-Infinity" } else { "Infinity" }
+    }
+    let neg = x < 0.0
+    let ax = if neg { -x } else { x }
+    let raw: str = ""
+    std.text.push_f64_shortest_compact(mut raw, ax)
+
+    // Extract minimal significand digits (no '.' or trailing '0') and decimal point position `point`
+    // such that value = 0.<digits> * 10^point.
+    let digits: str = ""
+    let point: i64 = 0
+    let e_pos = try raw.find("e")
+    if e_pos is .Ok(ei) {
+        let mant: view str = raw[..ei]
+        for i in 0..mant.len() {
+            let b = mant.byte(i)
+            if b >= '0' && b <= '9' { digits.push_byte(b) }
+        }
+        let exp_str: view str = raw[ei + 1..]
+        let exp_val = std.num.parse_i64(exp_str) ?? 0
+        point = exp_val + 1
+    } else {
+        let dot_pos = try raw.find(".")
+        if dot_pos is .Ok(di) {
+            if di == 1 && raw.byte(0) == '0' {
+                let z: u64 = 0
+                while di + 1 + z < raw.len() && raw.byte(di + 1 + z) == '0' {
+                    z += 1
+                }
+                let tail: view str = raw[di + 1 + z..]
+                digits.push(tail)
+                point = -(z.to_i64())
+            } else {
+                let head: view str = raw[..di]
+                digits.push(head)
+                let tail: view str = raw[di + 1..]
+                digits.push(tail)
+                point = di.to_i64()
+            }
+        } else {
+            point = raw.len().to_i64()
+            let end = raw.len()
+            while end > 1 && raw.byte(end - 1) == '0' {
+                end -= 1
+            }
+            let head: view str = raw[..end]
+            digits.push(head)
+        }
+    }
+
+    let k = digits.len()
+    let k_i64 = k.to_i64()
+    let out: str = if neg { "-" } else { "" }
+    if point >= k_i64 && point <= 21 {
+        out.push(digits)
+        for _ in 0..(point - k_i64).to_u64() {
+            out.push_byte('0')
+        }
+    } else if point > 0 && point <= 21 {
+        let split = point.to_u64()
+        let left: view str = digits[..split]
+        out.push(left)
+        out.push_byte('.')
+        let right: view str = digits[split..]
+        out.push(right)
+    } else if point > -6 && point <= 0 {
+        out.push("0.")
+        for _ in 0..(-point).to_u64() {
+            out.push_byte('0')
+        }
+        out.push(digits)
+    } else {
+        let exp = point - 1
+        if k == 1 {
+            out.push(digits)
+        } else {
+            let first: view str = digits[..1]
+            out.push(first)
+            out.push_byte('.')
+            let rest: view str = digits[1..]
+            out.push(rest)
+        }
+        if exp >= 0 {
+            out.push("e+")
+            std.text.push_i64(mut out, exp)
+        } else {
+            out.push("e")
+            std.text.push_i64(mut out, exp)
+        }
+    }
+    out
+}
+
+priv fn validate_check_value(mut errors: Vec<str>, name: str, min: f64, max: f64, value: f64, integer: bool) {
+    if !value.is_finite() || value < min || value > max || (integer && value.trunc() != value) {
+        let kind = if integer { "an integer " } else { "" }
+        let lo = validate_fmt_limit(min)
+        let hi = validate_fmt_limit(max)
+        let got = validate_js_format_f64(value)
+        errors.push("$name must be ${kind}between $lo and $hi, got $got")
+    }
+}
+
+priv fn validate_check_opt(mut errors: Vec<str>, name: str, min: f64, max: f64, value: Option<f64>, integer: bool) {
+    if value is .Some(v) {
+        validate_check_value(mut errors, name, min, max, v, integer)
+    }
+}
+
+/// Validates every present field of `s` and `copies`, failing with one `SettingsError` listing all
+/// out-of-range settings.
+pub fn validate_settings(s: PrintSettings, copies: f64) fails { SettingsError } {
+    let errors: Vec<str> = []
+    let home_x_max = dots_to_mm(399.0)
+    let home_y_max = dots_to_mm(100.0)
+    validate_check_opt(mut errors, "widthMm", WIDTH_MM_MIN, WIDTH_MM_MAX, s.width_mm, false)
+    validate_check_opt(mut errors, "lengthMm", LENGTH_MM_MIN, LENGTH_MM_MAX, s.length_mm, false)
+    validate_check_opt(mut errors, "darkness", DARKNESS_MIN, DARKNESS_MAX, s.darkness, true)
+    validate_check_opt(mut errors, "speedIps", SPEED_IPS_MIN, SPEED_IPS_MAX, s.speed_ips, true)
+    validate_check_opt(mut errors, "stopPositionMm", STOP_POSITION_MM_MIN, STOP_POSITION_MM_MAX, s.stop_position_mm, false)
+    validate_check_opt(mut errors, "homeXMm", 0.0, home_x_max, s.home_x_mm, false)
+    validate_check_opt(mut errors, "homeYMm", -home_y_max, home_y_max, s.home_y_mm, false)
+    validate_check_value(mut errors, "copies", COPIES_MIN, COPIES_MAX, copies, true)
+    if s.sensing is .Some(sensing) {
+        match sensing {
+            .Gap { gap_mm } => validate_check_value(mut errors, "gapMm", GAP_MM_MIN, GAP_MM_MAX, gap_mm, false),
+            .BlackMark { mark_mm, offset_mm } => {
+                validate_check_value(mut errors, "gapMm", GAP_MM_MIN, GAP_MM_MAX, mark_mm, false)
+                validate_check_value(mut errors, "markOffsetMm", MARK_OFFSET_MM_MIN, MARK_OFFSET_MM_MAX, offset_mm, false)
+            },
+            .Continuous { feed_mm } => validate_check_value(mut errors, "feedMm", FEED_MM_MIN, FEED_MM_MAX, feed_mm, false),
+        }
+    }
+    if s.post_print is .Some(.Cut { every }) {
+        validate_check_value(mut errors, "cutEvery", CUT_EVERY_MIN, CUT_EVERY_MAX, every, true)
+    }
+    if !errors.is_empty() {
+        let joined = std.text.join(errors, "\n  ")
+        fail SettingsError { message: "Invalid settings:\n  $joined" }
+    }
+}

@@ -1,0 +1,205 @@
+/// Guided check of the commands that are still unverified on the printer. Needs a person at the printer,
+/// 100 x 150 mm labels and the CLI in `dist/bp730i`. Run it with
+/// `blood run bp730i.hardware_check.main -- [--queue NAME | --host HOST]`.
+namespace bp730i.hardware_check
+
+/// The CLI under test. The check runs it as a user would.
+priv const CLI: str = "dist/bp730i"
+
+/// Values from the configuration label of this printer (`^E16`, sensor "See.").
+priv fn restore_args() -> Vec<str> { ["settings", "--stop", "16", "--sensor", "see-through"] }
+
+priv struct Step {
+    id: str,
+    proves: str,
+    /// CLI calls, in order. The target is added to each.
+    runs: Vec<Vec<str>>,
+    expect: str,
+}
+
+priv fn print_args(options: Vec<str>) -> Vec<str> {
+    let args: Vec<str> = ["print", bp730i.sample_pdf.SAMPLE_PATH, "--pages", "1"]
+    for o in options { args.push(o.clone()) }
+    args
+}
+
+priv fn steps(over_tcp: bool) -> Vec<Step> {
+    let steps: Vec<Step> = [
+        Step {
+            id: "stored-settings",
+            proves: "^G2 ^E are stored",
+            runs: [["settings", "--sensor", "auto", "--stop", "15"], ["self-test"]],
+            expect: "A configuration label with ^E15 and a sensor line that no longer starts with 'See.'. (2026-10-09: ^E15 stored, sensor stayed 'See.'.)",
+        },
+        Step {
+            id: "sensor-see-through",
+            proves: "^G1 = see-through",
+            runs: [["settings", "--sensor", "see-through"], ["self-test"]],
+            expect: "A configuration label whose sensor line starts with 'See.' again.",
+        },
+        Step {
+            id: "stop-position",
+            proves: "^E moves the stop position",
+            runs: [print_args(["--stop", "0"]), print_args(["--stop", "16"])],
+            expect: "After the second label the gap stops at the tear bar. After the first it stopped about 16 mm further back.",
+        },
+    ]
+    if over_tcp {
+        // Over CUPS the cancel arrives only after the whole job, too late to stop it. Over TCP it can overtake the job.
+        steps.push(Step {
+            id: "cancel",
+            proves: "~S,CANCEL",
+            runs: [print_args(["--copies", "5"]), ["cancel"]],
+            expect: "The printer stops before it has printed all 5 labels.",
+        })
+        for query in [bp730i.Query.Status, bp730i.Query.Config, bp730i.Query.Version] {
+            steps.push(Step {
+                id: "tcp-${query.name()}",
+                proves: query.command().trim().replace("\r\n", " "),
+                runs: [[query.name()]],
+                expect: "A reply was printed above and it looks like printer data.",
+            })
+        }
+    }
+    steps
+}
+
+/// Ctrl-C ends the check early, but the printer still gets its values back.
+@derive(Copy, Eq, Show) struct Interrupted {}
+
+/// A CLI call that failed.
+@derive(Eq, Show) struct CallFailed { message: str }
+
+/// Runs the CLI with inherited output.
+priv fn call(args: Vec<str>, target: Vec<str>) needs { std.sys.Process } fails { CallFailed, std.sys.IoError } {
+    let cmd = std.sys.command(CLI)
+    for a in args { cmd.args.push(a.clone()) }
+    for a in target { cmd.args.push(a.clone()) }
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    if std.sys.Process.run_status(cmd)?.status != .Code(0) {
+        fail CallFailed { message: "bp730i ${std.text.join(args, " ")} failed" }
+    }
+}
+
+/// Asks `question` and returns the trimmed answer, or `.None` at the end of the input.
+priv fn ask(question: str, watcher: std.sys.SignalWatcher, mut pending: std.bytes.Bytes) -> Option<str>
+    needs { std.sys.Poll, std.sys.Signals, std.sys.Stdio }
+    fails { Interrupted, std.sys.IoError }
+{
+    std.sys.Stdio.write_out("$question ")?
+    while true {
+        let end = std.bytes.find_byte(pending, 0, pending.len(), '\n')
+        if end < pending.len() {
+            let line = std.text.from_utf8_lossy(pending.view_of()[..end])
+            pending.consume(end + 1)
+            return .Some(line.trim())
+        }
+        wait_for_input(watcher)?
+        if std.sys.Stdio.read_in(mut pending)? == 0 { return .None }
+    }
+    .None
+}
+
+/// Waits until stdin has data. A plain read would not notice Ctrl-C.
+priv fn wait_for_input(watcher: std.sys.SignalWatcher) needs { std.sys.Poll, std.sys.Signals } fails { Interrupted, std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    while true {
+        if std.sys.Signals.try_recv(watcher)? is .Some(_) { fail Interrupted {} }
+        // Ctrl-C is noticed within 100 ms.
+        if std.sys.Poll.wait(mut poller, mut events, .Some(100_000_000))? > 0 { return }
+    }
+}
+
+priv fn save_report(path: str, report: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, "${std.text.join(report, "\n")}\n")?
+}
+
+priv fn run_steps(steps: Vec<Step>, target: Vec<str>, watcher: std.sys.SignalWatcher, path: str, mut report: Vec<str>)
+    needs { std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    fails { Interrupted, std.sys.IoError }
+{
+    let pending = std.bytes.Bytes.new()
+    std.sys.Stdio.write_out("The printer locks its command language at the first job after power-on.\nSwitch the printer off and on now, so that this check sends the first job (EZPL).\n")?
+    let _ = ask("Press Enter when the display shows ready.", watcher, mut pending)?
+    std.sys.Stdio.write_out("\nAnswer y (as expected), n (not as expected), s (skip). Add a note after a space: n shifted 2 mm\n\n")?
+    for step in steps {
+        std.sys.Stdio.write_out("\n== ${step.id}\nExpect: ${step.expect}\n")?
+        let error = ""
+        for args in step.runs {
+            if error.is_empty() {
+                try { call(args, target)? } catch {
+                    CallFailed { message } => {
+                        std.sys.Stdio.write_out("Error: $message\n")?
+                        error = message
+                    },
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.write_out("Error: cannot run $CLI\n")?
+                        error = "cannot run $CLI"
+                    },
+                }
+            }
+        }
+        let answer = ask("Result [y/n/s] + note:", watcher, mut pending)? ?? "s"
+        let space = std.bytes.find_byte(answer, 0, answer.len(), ' ')
+        let word = std.text.ascii_upper_str(answer[..space].clone())
+        let result = if word == "Y" { "as expected" } else if word == "N" { "NOT as expected" } else { "skipped" }
+        // Any other answer counts as skipped, and the report keeps all of it.
+        let note = if word == "Y" || word == "N" || word == "S" { answer[space..].trim() } else { answer.trim() }
+        let gap = if error.is_empty() || note.is_empty() { "" } else { "; " }
+        report.push("| ${step.id} | ${step.proves} | $result | $error$gap$note |")
+        save_report(path, report)?
+    }
+}
+
+/// Runs the check against `target`, then always restores the printer's values.
+priv fn run_check(target: Vec<str>, over_tcp: bool, label: str) -> u8
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    fails { CallFailed, std.sys.IoError }
+{
+    if !std.sys.Fs.exists(bp730i.sample_pdf.SAMPLE_PATH)? { bp730i.sample_pdf.write(bp730i.sample_pdf.SAMPLE_PATH)? }
+    let time = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
+    let path = "hardware-check-${time.replace(":", "-").replace(".", "-")}.md"
+    let report: Vec<str> = [
+        "# BP730i hardware check $time",
+        "",
+        "Transport: $label. Label: 100 x 150 mm, 2 mm gap.",
+        "",
+        "| Step | Proves | Result | Note |",
+        "|---|---|---|---|",
+    ]
+    let watcher = std.sys.Signals.open([std.sys.Signal.Int])?
+    let outcome = try { run_steps(steps(over_tcp), target, watcher, path, mut report)?; 0u8 } catch {
+        Interrupted {} => 130,
+        std.sys.IoError { path: failed, .. } => { std.sys.Stdio.eprintln("Cannot read or write $failed"); 1 },
+    }
+    std.sys.Signals.close(move watcher)?
+    std.sys.Stdio.write_out("\nRestoring this printer's values: ${std.text.join(restore_args(), " ")}\n")?
+    call(restore_args(), target)?
+    call(["self-test"], target)?
+    std.sys.Stdio.write_out("Check the configuration label: ^E16 and the sensor line 'See.'.\n")?
+    save_report(path, report)?
+    std.sys.Stdio.write_out("\nWrote $path. Steps marked \"as expected\" can be set to verified in src/reference.blood.\n")?
+    outcome
+}
+
+pub fn main() -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+{
+    let args = std.os.args()
+    let valid = args.is_empty() || (args.len() == 2 && (args[0] == "--host" || args[0] == "--queue"))
+    if !valid {
+        std.sys.Stdio.eprintln("Usage: blood run bp730i.hardware_check.main -- [--queue NAME | --host HOST]")
+        return 2
+    }
+    let over_tcp = !args.is_empty() && args[0] == "--host"
+    let target: Vec<str> = if args.is_empty() { ["--queue", bp730i.DEFAULT_QUEUE] } else { args.clone() }
+    let label = if over_tcp { target[1].clone() } else { "CUPS ${target[1]}" }
+    try { run_check(target, over_tcp, label)? } catch {
+        CallFailed { message } => { std.sys.Stdio.eprintln("Error: $message"); 1 },
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("Cannot read or write $path"); 1 },
+    }
+}

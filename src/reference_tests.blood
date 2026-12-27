@@ -1,0 +1,20 @@
+/// Tests for the EZPL command reference table and README.md synchronization.
+namespace bp730i
+
+test "COMMANDS holds all 29 documented EZPL commands" {
+    assert COMMANDS.len() == 29
+    assert COMMANDS[0].token == "^AD"
+    assert COMMANDS[28].token == "~B"
+}
+
+test "README.md command table between markers equals command_table()" {
+    provide { std.sys.SystemFs } {
+        let readme = std.sys.Fs.read_text("README.md")?
+        let start_marker = "<!-- command-table:start -->"
+        let end_marker = "<!-- command-table:end -->"
+        let start = readme.find(start_marker)?
+        let end = readme.find(end_marker)?
+        let between: view str = readme[start + start_marker.len()..end]
+        assert between == "\n\n${command_table()}\n\n"
+    }
+}

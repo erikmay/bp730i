@@ -1,0 +1,17 @@
+/// Driverless printing for the Labelident BP730i (Godex RT730i) label printer: EZPL over CUPS or TCP.
+Package {
+    name: "bp730i"
+    version: "0.2.0"
+    src: "src"
+    entry: "bp730i.main"
+    toolchain: "0.0.25"
+    deps: [Dep { name: "image", source: .Blood, caps: [] }]
+    ffi: Ffi {
+        symbols: ["FPDF_*", "FPDFBitmap_*", "bp730i_hide_system_fonts"]
+        common: Link { c_sources: ["src/fonts.c"] }
+        macos: Link {
+            libs: ["pdfium"]
+            lib_dirs: ["vendor/pdfium/lib"]
+        }
+    }
+}

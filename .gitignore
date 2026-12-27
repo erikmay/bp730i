@@ -3,6 +3,9 @@
 *.ezpl
 *.pdf
 *.png
-node_modules/
+!src/fixtures/*
+dist/
+vendor/
 samples/
 out/
+hardware-check-*.md
