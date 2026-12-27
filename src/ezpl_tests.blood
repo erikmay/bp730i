@@ -1,0 +1,416 @@
+/// Tests for EZPL encoding, decoding, controls, queries, status replies and complete jobs.
+namespace bp730i
+
+priv fn ezpl_t_blank(width: u64, height: u64) -> Bitmap {
+    let bytes_per_row = (width + 7) / 8
+    let b = std.bytes.Bytes.zeroed(bytes_per_row * height)
+    Bitmap { width, height, bytes_per_row, data: std.bytes.Bytes.into_vec(move b) }
+}
+
+/// "^Db" must not count as "^D": a lowercase letter after the token makes it a different command.
+priv fn ezpl_t_starts_with_whole_token(piece: str, token: str) -> bool {
+    if !piece.starts_with(token) { return false }
+    if piece.len() == token.len() { return true }
+    let next = piece.byte(token.len())
+    !(next >= 'a' && next <= 'z')
+}
+
+priv fn ezpl_t_all_nul(piece: str) -> bool {
+    if piece.is_empty() { return false }
+    for i in 0..piece.len() {
+        if piece.byte(i) != 0 { return false }
+    }
+    true
+}
+
+priv fn ezpl_t_bytes_eq_str(bytes: [u8], expected: str) -> bool {
+    let eb: [u8] = expected
+    bytes.eq(eb)
+}
+
+priv fn ezpl_t_starts_with_str(bytes: [u8], prefix: str) -> bool {
+    let pb: [u8] = prefix
+    if bytes.len() < pb.len() { return false }
+    bytes[..pb.len()].eq(pb)
+}
+
+priv fn ezpl_t_ends_with_str(bytes: [u8], suffix: str) -> bool {
+    let sb: [u8] = suffix
+    if bytes.len() < sb.len() { return false }
+    bytes[bytes.len() - sb.len()..].eq(sb)
+}
+
+test "matches the Windows driver's command sequence for a 100 x 150 mm tear-off job" {
+    let settings = PrintSettings {
+        width_mm: .Some(100.0),
+        length_mm: .Some(150.0),
+        sensing: .Some(.Gap { gap_mm: 2.0 }),
+        darkness: .Some(10.0),
+        speed_ips: .Some(4.0),
+        method: .Some(.DirectThermal),
+        post_print: .Some(.Tear),
+    }
+    let pages: Vec<Bitmap> = [ezpl_t_blank(1181, 1772)]
+    let out = encode_job(settings, pages, 1.0)?
+    let header = "^AD\r\n^O0\r\n^D0\r\n^S4\r\n^H10\r\n^C1\r\n^P1\r\n^Q150.0,2.0\r\n^W100\r\n^L\r\nQ0,0,148,1772\r"
+    let trailer = "\r\nE\r\n"
+    assert ezpl_t_starts_with_str(out, header)
+    assert out.len() == header.len() + 148 * 1772 + trailer.len()
+    assert ezpl_t_ends_with_str(out, trailer)
+}
+
+test "encodes black mark, cutter interval and offsets" {
+    let settings = PrintSettings {
+        length_mm: .Some(50.0),
+        sensing: .Some(.BlackMark { mark_mm: 3.0, offset_mm: -2.0 }),
+        post_print: .Some(.Cut { every: 5.0 }),
+        home_y_mm: .Some(-0.5),
+        stop_position_mm: .Some(28.0),
+    }
+    let out = encode_settings(settings)?
+    assert ezpl_t_bytes_eq_str(out, "^O0\r\n^D5\r\n^Q50.0,3.0,2.0-\r\n~Q-6\r\n^E28.0\r\n")
+}
+
+test "the bytes after an image are not part of it" {
+    let page = Bitmap { width: 8, height: 12, bytes_per_row: 1, data: Vec.filled(12, 0xFF) }
+    assert decode_graphics(encode_job(PrintSettings {}, [page.clone()], 1.0)?) == [page]
+}
+
+test "uses only commands listed in the reference table" {
+    let settings = PrintSettings {
+        width_mm: .Some(50.0),
+        length_mm: .Some(30.0),
+        sensing: .Some(.Gap { gap_mm: 2.0 }),
+        sensor: .Some(.Auto),
+        method: .Some(.ThermalTransfer),
+        darkness: .Some(8.0),
+        speed_ips: .Some(3.0),
+        post_print: .Some(.BatchCut),
+        stop_position_mm: .Some(12.0),
+        home_x_mm: .Some(1.0),
+        home_y_mm: .Some(1.0),
+        mirror: true,
+        inverse: true,
+    }
+    let pages: Vec<Bitmap> = [ezpl_t_blank(16, 2)]
+    let job_str = std.text.from_utf8(encode_job(settings, pages, 2.0)?)?
+    let cfg_str = std.text.from_utf8(encode_settings(settings)?)?
+    let all: Vec<str> = [
+        job_str,
+        cfg_str,
+        Control.Calibrate.command(),
+        Control.Feed.command(),
+        Control.Cancel.command(),
+        Control.SelfTest.command(),
+        Control.Reset.command(),
+        Query.Status.command(),
+        Query.Config.command(),
+        Query.Version.command(),
+    ]
+    let combined = std.text.join(all, "\r\n")
+
+    // Split on runs of \r and \n, filter empty and NUL-only pieces
+    let unknown: Vec<str> = []
+    let i: u64 = 0
+    let n = combined.len()
+    while i < n {
+        while i < n && (combined.byte(i) == '\r' || combined.byte(i) == '\n') {
+            i += 1
+        }
+        let start = i
+        while i < n && combined.byte(i) != '\r' && combined.byte(i) != '\n' {
+            i += 1
+        }
+        if i > start {
+            let piece: view str = combined[start..i]
+            if !ezpl_t_all_nul(piece) {
+                let matched = false
+                for c in COMMANDS {
+                    if ezpl_t_starts_with_whole_token(piece, c.token) {
+                        matched = true
+                        break
+                    }
+                }
+                if !matched {
+                    unknown.push(piece.to_owned())
+                }
+            }
+        }
+    }
+    assert unknown.is_empty()
+}
+
+test "sends no ^Q without a media type, so the stored gap stays" {
+    let out = encode_settings(PrintSettings {
+        width_mm: .Some(100.0),
+        length_mm: .Some(150.0),
+    })?
+    assert ezpl_t_bytes_eq_str(out, "^W100\r\n")
+}
+
+test "decodes back to the same raster" {
+    let data: Vec<u8> = [0x80, 0x01, 0xff, 0x0f, 0xf0, 0x00, 0xaa, 0x55, 0x81]
+    let page = Bitmap { width: 24, height: 3, bytes_per_row: 3, data: data.clone() }
+    let pages: Vec<Bitmap> = [page]
+    let decoded = decode_graphics(encode_job(PrintSettings {}, pages, 1.0)?)
+    assert decoded.len() == 1
+    assert decoded[0].width == 24
+    assert decoded[0].height == 3
+    assert decoded[0].bytes_per_row == 3
+    assert decoded[0].data == data
+}
+
+test "encode_settings matches reference-ts across sensing kinds, rounding, and offsets" {
+    assert ezpl_t_bytes_eq_str(encode_settings(PrintSettings {})?, "")
+
+    assert ezpl_t_bytes_eq_str(encode_settings(PrintSettings {
+        width_mm: .Some(50.5),
+        length_mm: .Some(10.0494),
+        sensing: .Some(.Gap { gap_mm: 0.0495 }),
+    })?, "^Q10.0,0.1\r\n^W51\r\n")
+
+    assert ezpl_t_bytes_eq_str(encode_settings(PrintSettings {
+        width_mm: .Some(50.49999999999999),
+        length_mm: .Some(10.05),
+        sensing: .Some(.Gap { gap_mm: 2.15 }),
+    })?, "^Q10.1,2.2\r\n^W50\r\n")
+
+    // Black mark positive, zero, -0.0, tiny negative, and rounding negative offsets
+    assert ezpl_t_bytes_eq_str(encode_settings(PrintSettings {
+        length_mm: .Some(50.0),
+        sensing: .Some(.BlackMark { mark_mm: 3.0, offset_mm: 2.5 }),
+    })?, "^Q50.0,3.0,2.5+\r\n")
+    assert ezpl_t_bytes_eq_str(encode_settings(PrintSettings {
+        length_mm: .Some(50.0),
+        sensing: .Some(.BlackMark { mark_mm: 3.0, offset_mm: 0.0 }),
+    })?, "^Q50.0,3.0,0.0+\r\n")
+    assert ezpl_t_bytes_eq_str(encode_settings(PrintSettings {
+        length_mm: .Some(50.0),
+        sensing: .Some(.BlackMark { mark_mm: 3.0, offset_mm: -0.0 }),
+    })?, "^Q50.0,3.0,0.0+\r\n")
+    assert ezpl_t_bytes_eq_str(encode_settings(PrintSettings {
+        length_mm: .Some(50.0),
+        sensing: .Some(.BlackMark { mark_mm: 3.0, offset_mm: -0.01 }),
+    })?, "^Q50.0,3.0,0.0-\r\n")
+    assert ezpl_t_bytes_eq_str(encode_settings(PrintSettings {
+        length_mm: .Some(50.0),
+        sensing: .Some(.BlackMark { mark_mm: 3.0, offset_mm: -0.0495 }),
+    })?, "^Q50.0,3.0,0.1-\r\n")
+
+    // Continuous media
+    assert ezpl_t_bytes_eq_str(encode_settings(PrintSettings {
+        length_mm: .Some(40.0),
+        sensing: .Some(.Continuous { feed_mm: 5.25 }),
+    })?, "^Q40.0,0,5.3\r\n")
+
+    // Method, post_print, sensor combinations
+    assert ezpl_t_bytes_eq_str(encode_settings(PrintSettings {
+        method: .Some(.ThermalTransfer),
+        post_print: .Some(.Peel),
+        sensor: .Some(.Reflective),
+    })?, "^AT\r\n^O1\r\n^D0\r\n^G0\r\n")
+    assert ezpl_t_bytes_eq_str(encode_settings(PrintSettings {
+        method: .Some(.DirectThermal),
+        post_print: .Some(.Tear),
+        sensor: .Some(.SeeThrough),
+    })?, "^AD\r\n^O0\r\n^D0\r\n^G1\r\n")
+    assert ezpl_t_bytes_eq_str(encode_settings(PrintSettings {
+        post_print: .Some(.BatchCut),
+        sensor: .Some(.Auto),
+    })?, "^O0\r\n^Db\r\n^G2\r\n")
+
+    // home_x and home_y rounding towards +infinity
+    assert ezpl_t_bytes_eq_str(encode_settings(PrintSettings {
+        home_x_mm: .Some(0.0),
+        home_y_mm: .Some(-0.01),
+    })?, "^R0\r\n~Q+0\r\n")
+    assert ezpl_t_bytes_eq_str(encode_settings(PrintSettings {
+        home_y_mm: .Some(-0.5 / DOTS_PER_MM),
+    })?, "~Q+0\r\n")
+    assert ezpl_t_bytes_eq_str(encode_settings(PrintSettings {
+        home_y_mm: .Some(-0.5001 / DOTS_PER_MM),
+    })?, "~Q-1\r\n")
+    assert ezpl_t_bytes_eq_str(encode_settings(PrintSettings {
+        home_y_mm: .Some(-1.5 / DOTS_PER_MM),
+    })?, "~Q-1\r\n")
+    assert ezpl_t_bytes_eq_str(encode_settings(PrintSettings {
+        home_y_mm: .Some(1.5 / DOTS_PER_MM),
+    })?, "~Q+2\r\n")
+
+    // stop_position micrometre rounding
+    assert ezpl_t_bytes_eq_str(encode_settings(PrintSettings { stop_position_mm: .Some(0.0494) })?, "^E0.0\r\n")
+    assert ezpl_t_bytes_eq_str(encode_settings(PrintSettings { stop_position_mm: .Some(0.0495) })?, "^E0.1\r\n")
+    assert ezpl_t_bytes_eq_str(encode_settings(PrintSettings { stop_position_mm: .Some(0.05) })?, "^E0.1\r\n")
+}
+
+test "mm_one_decimal handles negative values rounding to zero like JS (-0).toFixed(1)" {
+    assert mm_one_decimal(0.0) == "0.0"
+    assert mm_one_decimal(-0.0) == "0.0"
+    assert mm_one_decimal(-0.01) == "0.0"
+    assert mm_one_decimal(-0.0494) == "0.0"
+    assert mm_one_decimal(-0.0495) == "-0.1"
+    assert mm_one_decimal(-0.05) == "-0.1"
+    assert mm_one_decimal(-0.15) == "-0.2"
+    assert mm_one_decimal(-1.25) == "-1.3"
+    assert mm_one_decimal(0.0494) == "0.0"
+    assert mm_one_decimal(0.0495) == "0.1"
+    assert mm_one_decimal(1.05) == "1.1"
+    assert mm_one_decimal(1.15) == "1.2"
+    assert mm_one_decimal(2.25) == "2.3"
+    assert mm_one_decimal(150.0) == "150.0"
+}
+
+test "encode_job handles empty pages and multi-page jobs with mirror/inverse" {
+    let empty_pages: Vec<Bitmap> = []
+    let empty_job = encode_job(PrintSettings { darkness: .Some(8.0) }, empty_pages, 2.0)?
+    assert ezpl_t_bytes_eq_str(empty_job, "^H8\r\n^C1\r\n")
+
+    let p1 = Bitmap { width: 8, height: 1, bytes_per_row: 1, data: [0xaa] }
+    let p2 = Bitmap { width: 8, height: 1, bytes_per_row: 1, data: [0x55] }
+    let pages: Vec<Bitmap> = [p1, p2]
+    let job = encode_job(PrintSettings { mirror: true, inverse: true }, pages, 3.0)?
+    let decoded = decode_graphics(job)
+    assert decoded.len() == 2
+    assert decoded[0].data == [0xaa]
+    assert decoded[1].data == [0x55]
+    assert ezpl_t_starts_with_str(job, "^C1\r\n^P3\r\n^LMI\r\nQ0,0,1,1\r")
+}
+
+test "encode_job and encode_settings fail with SettingsError on invalid inputs" {
+    let bad_job = try encode_job(PrintSettings { width_mm: .Some(200.0) }, [], 0.0)
+    assert bad_job == .Err(SettingsError {
+        message: "Invalid settings:\n  widthMm must be between 4 and 106, got 200\n  copies must be an integer between 1 and 9999, got 0",
+    })
+    let bad_cfg = try encode_settings(PrintSettings { darkness: .Some(25.0) })
+    assert bad_cfg == .Err(SettingsError {
+        message: "Invalid settings:\n  darkness must be an integer between 0 and 19, got 25",
+    })
+}
+
+test "decode_graphics skips embedded Q headers, handles raw bytes and truncated payloads without trapping" {
+    // Embedded fake Q header inside image payload must be skipped
+    let fake_payload: Vec<u8> = b"\r\nQ0,0,1,1\rX"
+    let page = Bitmap { width: 32, height: 3, bytes_per_row: 4, data: fake_payload.clone() }
+    let job = encode_job(PrintSettings {}, [page], 1.0)?
+    let dec = decode_graphics(job)
+    assert dec.len() == 1
+    assert dec[0].width == 32
+    assert dec[0].height == 3
+    assert dec[0].bytes_per_row == 4
+    assert dec[0].data == fake_payload
+
+    // Truncated payload clamps cleanly to end of data
+    let trunc: Vec<u8> = b"Q0,0,4,3\r\xaa\xbb\xcc"
+    let dec_trunc = decode_graphics(trunc)
+    assert dec_trunc.len() == 1
+    assert dec_trunc[0].width == 32
+    assert dec_trunc[0].height == 3
+    assert dec_trunc[0].bytes_per_row == 4
+    assert dec_trunc[0].data == [0xaa, 0xbb, 0xcc]
+
+    // Huge dimensions in malformed header must clamp without integer overflow trap
+    let huge: Vec<u8> = b"Q0,0,99999999999999999999,99999999999999999999\r\x01\x02"
+    let dec_huge = decode_graphics(huge)
+    assert dec_huge.len() == 1
+    assert dec_huge[0].data == [0x01, 0x02]
+
+    // LF terminator (GoLabel)
+    let lf: Vec<u8> = b"Q0,0,2,1\n\x12\x34"
+    let dec_lf = decode_graphics(lf)
+    assert dec_lf.len() == 1
+    assert dec_lf[0].width == 16
+    assert dec_lf[0].data == [0x12, 0x34]
+
+    // Back-to-back without \r\n: ^ only matches at byte 0
+    let no_crlf: Vec<u8> = b"Q0,0,1,1\r\xaaQ0,0,1,1\r\xbb"
+    let dec_no_crlf = decode_graphics(no_crlf)
+    assert dec_no_crlf.len() == 1
+    assert dec_no_crlf[0].data == [0xaa]
+
+    // Back-to-back with \r\n
+    let with_crlf: Vec<u8> = b"Q0,0,1,1\r\xaa\r\nQ0,0,1,1\r\xbb"
+    let dec_with_crlf = decode_graphics(with_crlf)
+    assert dec_with_crlf.len() == 2
+    assert dec_with_crlf[0].data == [0xaa]
+    assert dec_with_crlf[1].data == [0xbb]
+
+    // \r\n consumed inside first image payload cannot start second match
+    let crlf_inside: Vec<u8> = b"Q0,0,2,1\r\r\nQ0,0,1,1\r\xbb"
+    let dec_inside = decode_graphics(crlf_inside)
+    assert dec_inside.len() == 1
+    assert dec_inside[0].data == [0x0d, 0x0a]
+
+    // Zero-size image followed by valid image
+    let zero_then: Vec<u8> = b"Q0,0,0,0\r\r\nQ0,0,1,1\r\x7f"
+    let dec_zero = decode_graphics(zero_then)
+    assert dec_zero.len() == 2
+    assert dec_zero[0].data.is_empty()
+    assert dec_zero[1].data == [0x7f]
+
+    // Malformed Q header then valid Q header, and double CRLF
+    let bad_then: Vec<u8> = b"Q1,2\r\nQ0,0,1,1\r\x55"
+    let dec_bad = decode_graphics(bad_then)
+    assert dec_bad.len() == 1
+    assert dec_bad[0].data == [0x55]
+
+    let dbl_crlf: Vec<u8> = b"\r\n\r\nQ0,0,1,1\r\x42"
+    let dec_dbl = decode_graphics(dbl_crlf)
+    assert dec_dbl.len() == 1
+    assert dec_dbl[0].data == [0x42]
+
+    // Non-UTF-8 raw bytes 0xff 0xfe
+    let raw_hi: Vec<u8> = b"Q0,0,2,1\r\xff\xfe"
+    let dec_hi = decode_graphics(raw_hi)
+    assert dec_hi.len() == 1
+    assert dec_hi[0].data == [0xff, 0xfe]
+}
+
+test "Control and Query names and commands match reference-ts" {
+    assert Control.Calibrate.name() == "calibrate"
+    assert Control.Calibrate.command() == "~S,SENSOR\r\n"
+    assert Control.Feed.name() == "feed"
+    assert Control.Feed.command() == "~S,FEED\r\n"
+    assert Control.Cancel.name() == "cancel"
+    assert Control.Cancel.command() == "~S,CANCEL\r\n"
+    assert Control.SelfTest.name() == "self-test"
+    assert Control.SelfTest.command() == "~V\r\n"
+    assert Control.Reset.name() == "reset"
+    assert Control.Reset.command() == "~Z\r\n"
+
+    assert Query.Status.name() == "status"
+    assert Query.Status.command() == "^XSET,IMMEDIATE,1\r\n~S,STATUS\r\n"
+    assert Query.Config.name() == "config"
+    assert Query.Config.command() == "^XGET,CONFIG\r\n"
+    assert Query.Version.name() == "version"
+    assert Query.Version.command() == "~B\r\n"
+}
+
+test "describe_reply decodes status codes and trims replies identically to reference-ts" {
+    assert describe_reply(.Status, "00,00000\r\n") == "00,00000\nStatus 00: Ready, 0 labels left in job"
+    assert describe_reply(.Status, "  03,00042  \n") == "03,00042\nStatus 03: Ribbon empty, 42 labels left in job"
+    assert describe_reply(.Status, "prefix 13,00001") == "prefix 13,00001\nStatus 13: Waiting for label removal (peel), 1 labels left in job"
+    assert describe_reply(.Status, "123,00005") == "123,00005\nStatus 23: unknown code, 5 labels left in job"
+    assert describe_reply(.Status, "99,00007") == "99,00007\nStatus 99: unknown code, 7 labels left in job"
+    assert describe_reply(.Status, "00,000001") == "00,000001"
+    assert describe_reply(.Status, "bad reply\r\n") == "bad reply"
+    assert describe_reply(.Config, "  ^S5 ^H8  \r\n") == "^S5 ^H8"
+    assert describe_reply(.Version, "  G500 1.00  \n") == "G500 1.00"
+
+    // Spot-check all remaining documented status codes
+    assert describe_reply(.Status, "01,00000") == "01,00000\nStatus 01: Media empty or media jam, 0 labels left in job"
+    assert describe_reply(.Status, "02,00000") == "02,00000\nStatus 02: Media jam, 0 labels left in job"
+    assert describe_reply(.Status, "04,00000") == "04,00000\nStatus 04: Print head open, 0 labels left in job"
+    assert describe_reply(.Status, "05,00000") == "05,00000\nStatus 05: Rewinder full, 0 labels left in job"
+    assert describe_reply(.Status, "06,00000") == "06,00000\nStatus 06: File system full, 0 labels left in job"
+    assert describe_reply(.Status, "07,00000") == "07,00000\nStatus 07: Filename not found, 0 labels left in job"
+    assert describe_reply(.Status, "08,00000") == "08,00000\nStatus 08: Duplicate name, 0 labels left in job"
+    assert describe_reply(.Status, "09,00000") == "09,00000\nStatus 09: Syntax error, 0 labels left in job"
+    assert describe_reply(.Status, "10,00000") == "10,00000\nStatus 10: Cutter jam, 0 labels left in job"
+    assert describe_reply(.Status, "11,00000") == "11,00000\nStatus 11: Extended memory not found, 0 labels left in job"
+    assert describe_reply(.Status, "20,00000") == "20,00000\nStatus 20: Pause, 0 labels left in job"
+    assert describe_reply(.Status, "21,00000") == "21,00000\nStatus 21: Setting mode, 0 labels left in job"
+    assert describe_reply(.Status, "22,00000") == "22,00000\nStatus 22: Keyboard mode, 0 labels left in job"
+    assert describe_reply(.Status, "50,00000") == "50,00000\nStatus 50: Printing, 0 labels left in job"
+    assert describe_reply(.Status, "60,00000") == "60,00000\nStatus 60: Data in process, 0 labels left in job"
+    assert describe_reply(.Status, "62,00000") == "62,00000\nStatus 62: Print head overheat, 0 labels left in job"
+}

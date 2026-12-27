@@ -1,6 +1,6 @@
 # bp730i
 
-A Bun library and CLI that prints on the Labelident BP730i label printer from macOS without a vendor driver. The BP730i is a rebranded Godex RT730i (300 dpi, 105.7 mm print width). The tool renders PDF, PNG and JPEG files to 1-bit labels and sends them as EZPL through a raw CUPS queue (USB) or TCP port 9100.
+A [Blood](https://github.com/anomalyco/blood) library and CLI that prints on the Labelident BP730i label printer from macOS without a vendor driver. The BP730i is a rebranded Godex RT730i (300 dpi, 105.7 mm print width). The tool renders PDF, PNG and JPEG files to 1-bit labels and sends them as EZPL through a raw CUPS queue (USB) or TCP port 9100.
 
 Most commands come from the decompiled Windows driver (`Generic_BP_v2023.2.exe`, a Seagull Scientific driver) and from GoLabel II. A few come only from the Godex EZPL manual. The [command reference](#command-reference) names the source of each command and whether it worked on the real printer.
 
@@ -8,16 +8,18 @@ Most commands come from the decompiled Windows driver (`Generic_BP_v2023.2.exe`,
 
 ## Install
 
-You need macOS with the printer on USB and [Bun](https://bun.sh) (tested with 1.4.3). PDFs render with PDFium, the PDF engine of Chrome, as WebAssembly, so there is nothing else to install.
+You need a Mac with Apple Silicon and macOS 15 or later, the Xcode Command Line Tools, the printer on USB, and [Blood](https://github.com/anomalyco/blood#get-started) 0.0.25. Blood is pre-alpha and changes without backward compatibility, so `package.blood` pins this version.
 
 ```sh
 git clone https://github.com/erikmay/bp730i.git
 cd bp730i
-bun install
-bun link            # optional: puts `bp730i` on your PATH
+sh scripts/build.sh
+ln -s "$PWD/dist/bp730i" ~/.local/bin/bp730i   # optional: puts `bp730i` on your PATH
 ```
 
-Without `bun link`, run the CLI as `bun src/cli.ts <command>`.
+PDFs render with PDFium, the PDF engine of Chrome. The build downloads a [prebuilt library](https://github.com/bblanchon/pdfium-binaries), checks its SHA-256 and puts it in `dist/lib`. The program finds it there, so keep `dist` together if you move it. Without `ln`, run the CLI as `dist/bp730i <command>`.
+
+PDFium does not see the fonts installed on the Mac. A font that is missing from a PDF comes from PDFium's built-in set, so a label looks the same on every Mac. Embed the fonts in the PDF if the exact typeface matters.
 
 ### Create the raw CUPS queue
 
@@ -126,38 +128,49 @@ Direct USB access without CUPS is not included. On macOS it needs libusb or IOKi
 
 ## Use the library
 
-```ts
-import { DEFAULT_IMAGE_OPTIONS, encodeJob, renderLabels, send } from "bp730i";
-
-const settings = {
-  widthMm: 100,
-  lengthMm: 150,
-  sensing: { kind: "gap", gapMm: 2 },
-  method: "direct-thermal",
-  darkness: 8,
-  speedIps: 4,
-} as const;
-
-const pages = await renderLabels("label.pdf", settings, { ...DEFAULT_IMAGE_OPTIONS, dither: "floyd-steinberg" });
-const job = encodeJob({ settings, pages, copies: 1 });
-await send({ kind: "cups", queue: "BP730i_RAW" }, job);
-// or: await send({ kind: "tcp", host: "192.168.1.50", port: 9100 }, job);
+```blood
+fn print_label(path: str) needs { bp730i.Pdfium, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio }
+    fails { bp730i.RenderError, bp730i.SettingsError, bp730i.TransportError }
+{
+    let settings = bp730i.PrintSettings {
+        width_mm: .Some(100.0),
+        length_mm: .Some(150.0),
+        sensing: .Some(.Gap { gap_mm: 2.0 }),
+        method: .Some(.DirectThermal),
+        darkness: .Some(8.0),
+        speed_ips: .Some(4.0),
+    }
+    let image = bp730i.ImageOptions { dither: .FloydSteinberg }
+    let pages = bp730i.render_labels(path, 100.0, 150.0, image, .None)?
+    let job = bp730i.encode_job(settings, pages, 1.0)?
+    bp730i.send(.Cups { queue: "BP730i_RAW" }, job, "label")?
+    // or: bp730i.send(.Tcp { host: "192.168.1.50", port: 9100 }, job, "label")?
+}
 ```
 
-`encodeJob` and `encodeSettings` validate the settings and throw one error that lists every value out of range. `CONTROLS` holds the one-way commands (calibrate, feed, cancel, self-test, reset) and `QUERIES` the commands that answer (status, config, version). `exchange` sends bytes over TCP and returns the printer's answer, and `describeReply` decodes a status answer.
+`encode_job` and `encode_settings` validate the settings and fail with one error that lists every value out of range. `Control` holds the one-way commands (calibrate, feed, cancel, self-test, reset) and `Query` the commands that answer (status, config, version). `exchange` sends bytes over TCP and returns the printer's answer, and `describe_reply` decodes a status answer.
+
+Call it inside `provide { bp730i.Pdfium } { ... }` in your `main`, because Blood does not wire C libraries by itself.
+
+PDFium is not in this repository, so a `.Git` dependency does not work. Use a workspace with a clone of this repository as a member:
+
+1. Run `sh scripts/fetch-pdfium.sh` in the clone.
+2. Move the `toolchain` line from its `package.blood` to your `workspace.blood`. Blood allows the line only there.
+3. Add `Dep { name: "bp730i", source: .Path { path: "../bp730i" }, allow_ffi: true }` to your package and run `blood pkg lock`.
 
 ## Check the commands on the printer
 
 Run this on the Mac with the printer connected and the 100 x 150 mm labels loaded:
 
 ```sh
-bun scripts/hardware-check.ts                         # over CUPS
-bun scripts/hardware-check.ts --host 192.168.1.50     # over TCP, adds the query steps
+sh scripts/build.sh
+blood run bp730i.hardware_check.main                            # over CUPS
+blood run bp730i.hardware_check.main -- --host 192.168.1.50     # over TCP, adds the query steps
 ```
 
 The script covers only the commands that are still unverified, in 3 steps (7 with `--host`), and uses a few labels. It first asks you to switch the printer off and on, so that its EZPL job is the first job after power-on (see [Language lock](#language-lock)). The first two steps store test values and print configuration labels that must show them. At the end, also after an error or Ctrl-C, the script restores this printer's values (`--stop 16 --sensor see-through`) and prints a configuration label to confirm them. It saves the answers after each step. Each step says what you should see, then asks `y`, `n` or `s` (skip) and an optional note. The answers go to `hardware-check-<time>.md`.
 
-Results of the run on 2026-10-09 (USB, CUPS):
+Results of the run on 2026-10-09 (USB, CUPS), with the TypeScript version of this tool. The Blood version sends the same commands:
 
 | Command | Result |
 |---|---|
@@ -171,7 +184,7 @@ Results of the run on 2026-10-09 (USB, CUPS):
 
 Once, a job sent right after `--home-x 5 --home-y 5` stalled: CUPS kept sending, the printer showed Ready and took no data. The cause is not known. `bp730i reset` recovers the printer.
 
-For each step marked "as expected", set the command to verified in `src/reference.ts`, then run `bun run docs:commands` to update the table below.
+For each step marked "as expected", set the command to verified in `src/reference.blood`, then run `blood run bp730i.command_table.main` to update the table below.
 
 ## Can plain commands replace the Windows driver?
 
@@ -233,12 +246,14 @@ These are the main findings. The details are in [docs/reverse-engineering](docs/
 - **The sources disagree on `^G`.** The EZPL manual gives `^G0`/`^G1` opposite meanings on two pages. The hardware check settles `^G1` through the configuration label.
 - **Neither the driver nor GoLabel handles the language lock.** No module sends a language switch, and no command brings a ZPL-locked printer back to EZPL. Only a power cycle does.
 
-To repeat the extraction, run `bun tools/re/fetch-and-unpack.ts [dir] [--ghidra] [--ilspy]`. It downloads the driver, GoLabel, the EZPL manual and the RT730i manual, checks their SHA-256 and unpacks them. With `--ghidra` it decompiles the four driver modules with Ghidra headless (`GHIDRA_HOME` must be set). With `--ilspy` it decompiles the GoLabel assemblies (`ILSPYCMD` or `ilspycmd` on the PATH). The Ghidra scripts and the helper scripts that the analysis used are in `tools/re/`.
+To repeat the extraction, run `blood run bp730i.fetch_drivers.main -- [dir] [--ghidra] [--ilspy]`. It downloads the driver, GoLabel, the EZPL manual and the RT730i manual, checks their SHA-256 and unpacks them. With `--ghidra` it decompiles the four driver modules with Ghidra headless (`GHIDRA_HOME` must be set). With `--ilspy` it decompiles the GoLabel assemblies (`ILSPYCMD` or `ilspycmd` on the PATH). The Ghidra scripts and the helper scripts that the analysis used are in `tools/re/`.
 
 ## Develop
 
 ```sh
-bun run check        # tsc, oxlint, oxfmt check, README table check, tests
-bun run format       # oxfmt, then oxlint --fix
-bun scripts/make-sample-pdf.ts samples/sample-100x150.pdf   # synthetic 2-page test PDF
+sh scripts/check.sh                       # type check, lint, README table check, tests
+blood run bp730i.command_table.main       # update the command table in this file
+blood run bp730i.sample_pdf.main          # synthetic 2-page test PDF in samples/
 ```
+
+The first version of this tool was written in TypeScript for Bun. It is in the Git history before version 0.2.0.

@@ -1,0 +1,85 @@
+/// PDF rendering with PDFium, the PDF engine of Chrome.
+namespace bp730i
+
+@repr(transparent) @derive(Copy)
+priv struct PdfDocument { priv raw: u64 }
+
+@repr(transparent) @derive(Copy)
+priv struct PdfPage { priv raw: u64 }
+
+@repr(transparent) @derive(Copy)
+priv struct PdfBitmap { priv raw: u64 }
+
+/// The PDFium C API. Not thread-safe.
+pub extern service Pdfium {
+    fn init() = "FPDF_InitLibrary"
+    fn destroy() = "FPDF_DestroyLibrary"
+    /// Defined in `fonts.c`. Call it after every `init`.
+    fn hide_system_fonts() = "bp730i_hide_system_fonts"
+    fn last_error() -> std.ffi.CULong = "FPDF_GetLastError"
+    /// PDFium reads `data` until `close_document`.
+    fn load_document(data: [u8], password: std.ffi.CStr) -> Option<PdfDocument> = "FPDF_LoadMemDocument64"
+    fn close_document(doc: PdfDocument) = "FPDF_CloseDocument"
+    fn page_count(doc: PdfDocument) -> i32 = "FPDF_GetPageCount"
+    fn load_page(doc: PdfDocument, index: i32) -> Option<PdfPage> = "FPDF_LoadPage"
+    fn close_page(page: PdfPage) = "FPDF_ClosePage"
+    fn page_width(page: PdfPage) -> f32 = "FPDF_GetPageWidthF"
+    fn page_height(page: PdfPage) -> f32 = "FPDF_GetPageHeightF"
+    /// PDFium draws into `pixels` until `destroy_bitmap`.
+    fn create_bitmap(width: i32, height: i32, format: i32, @ptr mut pixels: [u8], stride: i32) -> Option<PdfBitmap> = "FPDFBitmap_CreateEx"
+    fn destroy_bitmap(bitmap: PdfBitmap) = "FPDFBitmap_Destroy"
+    fn render(bitmap: PdfBitmap, page: PdfPage, x: i32, y: i32, width: i32, height: i32, rotate: i32, flags: i32) = "FPDF_RenderPageBitmap"
+}
+
+priv const FPDFBITMAP_GRAY: i32 = 1
+priv const FPDF_ANNOT: i32 = 0x01
+priv const FPDF_PRINTING: i32 = 0x800
+
+/// Largest page in pixels, one byte each. A0 has 140 million at the printer resolution.
+priv const MAX_PAGE_PIXELS: f64 = 536_870_912.0
+
+/// Renders PDF pages as 8-bit grayscale at the printer resolution, with annotations, in print mode.
+pub fn render_pdf(bytes: [u8], pages: Option<PageRange>) -> Vec<GrayImage> needs { Pdfium } fails { RenderError } {
+    Pdfium.init()
+    defer Pdfium.destroy()
+    Pdfium.hide_system_fonts()
+    let .Some(doc) = Pdfium.load_document(bytes, c"") else {
+        fail RenderError { message: "Cannot open the PDF (PDFium error ${Pdfium.last_error().to_u64()})." }
+    }
+    defer Pdfium.close_document(doc)
+    let count = Pdfium.page_count(doc).to_u64()
+    let range = pages ?? PageRange { first: 1 }
+    let last = std.num.min(range.last ?? count, count)
+    if range.first == 0 || range.first > last {
+        fail RenderError { message: "No pages to print: the PDF has $count page(s). Check the page range." }
+    }
+    let images: Vec<GrayImage> = []
+    for number in range.first..=last {
+        images.push(render_page(doc, number)?)
+    }
+    images
+}
+
+priv fn render_page(doc: PdfDocument, number: u64) -> GrayImage needs { Pdfium } fails { RenderError } {
+    let .Some(page) = Pdfium.load_page(doc, (number - 1).to_i32()) else {
+        fail RenderError { message: "Cannot load PDF page $number." }
+    }
+    defer Pdfium.close_page(page)
+    let dots_wide = std.f64.ceil(Pdfium.page_width(page).to_f64() * 300.0 / 72.0)
+    let dots_high = std.f64.ceil(Pdfium.page_height(page).to_f64() * 300.0 / 72.0)
+    // Written so that infinity and NaN fail too.
+    if !(dots_wide <= MAX_PAGE_PIXELS && dots_high <= MAX_PAGE_PIXELS && dots_wide * dots_high <= MAX_PAGE_PIXELS) {
+        fail RenderError { message: "PDF page $number is too large to render." }
+    }
+    let width = dots_wide.to_u64()
+    let height = dots_high.to_u64()
+    let w = width.to_i32()
+    let h = height.to_i32()
+    let data: Vec<u8> = Vec.filled(width * height, 255)
+    let .Some(bitmap) = Pdfium.create_bitmap(w, h, FPDFBITMAP_GRAY, mut data, w) else {
+        fail RenderError { message: "Cannot create a ${width}x$height bitmap for PDF page $number." }
+    }
+    Pdfium.render(bitmap, page, 0, 0, w, h, 0, FPDF_ANNOT + FPDF_PRINTING)
+    Pdfium.destroy_bitmap(bitmap)
+    GrayImage { width, height, data }
+}

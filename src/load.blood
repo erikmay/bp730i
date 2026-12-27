@@ -1,0 +1,231 @@
+/// Page selection and image input for label printing.
+namespace bp730i
+
+// ECMAScript String.trim also strips Unicode separators and the byte order mark.
+priv const RANGE_SPACE: str = " \t\n\r\u{b}\u{c}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}"
+
+priv fn page_number(digits: str, spec: str) -> f64 fails { RenderError } {
+    let bytes: [u8] = digits
+    for b in bytes {
+        if !std.text.is_ascii_digit(b) {
+            fail RenderError { message: "Invalid page range \"$spec\". Use N, N-M, or N-." }
+        }
+    }
+    if digits.is_empty() { fail RenderError { message: "Invalid page range \"$spec\". Use N, N-M, or N-." } }
+    // Number() accepts arbitrarily long digit strings. Even an overflowing
+    // page number can be compared and then clipped to the document length.
+    std.num.parse_f64(digits) ?? std.f64.INFINITY
+}
+
+/// Parse a single page, an inclusive range, or an open range such as "4-".
+pub fn parse_page_range(spec: str) -> PageRange fails { RenderError } {
+    let text = spec.trim_matches(RANGE_SPACE)
+    let dash = text.find("-") ?? text.len()
+    let first = page_number(text[..dash], spec)?
+    let last = if dash == text.len() { first }
+        else if dash + 1 == text.len() { std.f64.INFINITY }
+        else { page_number(text[dash + 1..], spec)? }
+    if first < 1.0 || last < first { fail RenderError { message: "Invalid page range \"$spec\"." } }
+    PageRange { first: first.to_u64(), last: if dash + 1 == text.len() { .None } else { .Some(last.to_u64()) } }
+}
+
+/// Load a PDF, PNG or JPEG as one grayscale image per page. Ignore EXIF rotation.
+pub fn load_pages(path: str, pages: Option<PageRange>) -> Vec<GrayImage>
+    needs { std.sys.Fs, Pdfium } fails { RenderError }
+{
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind: .NotFound | .NotDir | .IsDir, .. } => fail RenderError { message: "File not found: $path" },
+        std.sys.IoError { kind, .. } => fail RenderError { message: "Cannot read $path ($kind)." },
+    }
+    let input = bytes.view_of()
+    if input.starts_with(b"%PDF") { return render_pdf(input, pages)? }
+    let png = input.starts_with(b"\x89PNG")
+    if !png && !input.starts_with(b"\xff\xd8") {
+        fail RenderError { message: "Unsupported input. Use PDF, PNG or JPEG." }
+    }
+    if pages is .Some(range) && (range.first != 1 || (range.last ?? 1) != 1) {
+        fail RenderError { message: "Page ranges apply only to PDF input." }
+    }
+    let kind = if png { "PNG" } else { "JPEG" }
+    let img = decode_picture(input, png) catch {
+        image.Error.Malformed => fail RenderError { message: "Cannot read the $kind file: it is damaged." },
+        image.Error.Unsupported => fail RenderError { message: "Cannot read the $kind file: it uses an unsupported format." },
+        image.Error.PixelLimit { w, h } => fail RenderError { message: "Cannot read the $kind file: ${w}x$h pixels is too large." },
+    }
+    [flatten_on_white(img)]
+}
+
+/// Render each selected page at printer resolution, clipped to the print head.
+pub fn render_labels(path: str, width_mm: f64, length_mm: f64, image: ImageOptions, pages: Option<PageRange>) -> Vec<Bitmap>
+    needs { std.sys.Fs, Pdfium } fails { RenderError }
+{
+    if !(length_mm <= LENGTH_MM_MAX) { fail RenderError { message: "A label can be at most ${validate_fmt_limit(LENGTH_MM_MAX)} mm long." } }
+    let width = std.num.min(std.num.max(mm_to_dots(width_mm), 0).to_u64(), MAX_PRINT_WIDTH_DOTS)
+    let height = std.num.max(mm_to_dots(length_mm), 0).to_u64()
+    let images = load_pages(path, pages)?
+    [rasterize(page, width, height, image) for page in images]
+}
+
+priv fn flatten_on_white(img: image.Image) -> GrayImage {
+    let width = img.w.to_u64()
+    let height = img.h.to_u64()
+    let data: Vec<u8> = Vec.with_capacity(width * height)
+    for i in 0..width * height {
+        let p = i * 4
+        let r = img.pixels[p].to_f64()
+        let g = img.pixels[p + 1].to_f64()
+        let b = img.pixels[p + 2].to_f64()
+        let a = img.pixels[p + 3].to_f64() / 255.0
+        // Round once after blending luminance, never per channel.
+        let lum = 0.299 * r + 0.587 * g + 0.114 * b
+        data.push(js_round(lum * a + 255.0 * (1.0 - a)).to_u8())
+    }
+    GrayImage { width, height, data }
+}
+
+priv fn decode_picture(bytes: [u8], png: bool) -> image.Image fails { image.Error } {
+    // jpeg-js was configured with a 1024 MiB memory budget. Use the largest
+    // RGBA buffer the image package supports, above its default 32 MP limit.
+    let caps = image.Caps { max_pixels: image.MAX_RASTER_PIXELS }
+    if !png { return image.jpeg_decode_with(bytes, caps, image.JpegOptions {})? }
+    if bytes.len() > 24 && bytes[24] == 16 { return decode_png16(bytes, caps)? }
+    image.png_decode(bytes, caps, .Libpng)?
+}
+
+// Both conversions in image.png_decode discard sample bits we need. Keep
+// the package's header, chunk and zlib validation and expand 16-bit rows here.
+@derive(Copy)
+priv struct PngPass {
+    priv x: u64,
+    priv y: u64,
+    priv dx: u64,
+    priv dy: u64,
+}
+
+priv const ADAM7_PASSES: [PngPass; 7] = [
+    PngPass { x: 0, y: 0, dx: 8, dy: 8 },
+    PngPass { x: 4, y: 0, dx: 8, dy: 8 },
+    PngPass { x: 0, y: 4, dx: 4, dy: 8 },
+    PngPass { x: 2, y: 0, dx: 4, dy: 4 },
+    PngPass { x: 0, y: 2, dx: 2, dy: 4 },
+    PngPass { x: 1, y: 0, dx: 2, dy: 2 },
+    PngPass { x: 0, y: 1, dx: 1, dy: 2 },
+]
+
+priv fn png_predict(filter: u8, left: u8, up: u8, diagonal: u8) -> u8 {
+    match filter {
+        0 => 0,
+        1 => left,
+        2 => up,
+        3 => ((left.to_u16() + up.to_u16()) / 2).to_u8(),
+        _ => {
+            let a = left.to_i32()
+            let b = up.to_i32()
+            let c = diagonal.to_i32()
+            let p = a + b - c
+            let pa = (p - a).abs()
+            let pb = (p - b).abs()
+            let pc = (p - c).abs()
+            if pa <= pb && pa <= pc { left } else if pb <= pc { up } else { diagonal }
+        },
+    }
+}
+
+// pngjs uses floor(v * 255 / 65535 + 0.5). The denominator reduces to
+// 257, so the exact integer calculation has no halfway cases.
+priv fn png_sample(row: [u8], at: u64) -> u8 {
+    ((std.bytes.load_u16_be(row, at).to_u32() + 128) / 257).to_u8()
+}
+
+priv fn png16_pass(pass: PngPass, bpp: u64, key: [u8], mut raw: [u8], mut pos: u64, mut img: image.Image)
+    fails { image.Error }
+{
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    if pass.x >= w || pass.y >= h { return }
+    let stride = 1 + (w - pass.x + pass.dx - 1) / pass.dx * bpp
+    let y = pass.y
+    while y < h {
+        let filter = raw[pos]
+        if filter > 4 { fail .Malformed }
+        let start = pos + 1
+        let end = pos + stride
+        for i in start..end {
+            let left = if i >= start + bpp { raw[i - bpp] } else { 0 }
+            let up = if y > pass.y { raw[i - stride] } else { 0 }
+            let diag = if y > pass.y && i >= start + bpp { raw[i - stride - bpp] } else { 0 }
+            raw[i] = raw[i].wrapping_add(png_predict(filter, left, up, diag))
+        }
+        let at = start
+        let x = pass.x
+        while x < w {
+            let p = (y * w + x) * 4
+            // Compare tRNS before scaling. Transparent pixels stay zeroed.
+            if key.is_empty() || !raw[at..at + bpp].eq(key) {
+                let r = png_sample(raw, at)
+                img.pixels[p] = r
+                img.pixels[p + 1] = if bpp >= 6 { png_sample(raw, at + 2) } else { r }
+                img.pixels[p + 2] = if bpp >= 6 { png_sample(raw, at + 4) } else { r }
+                img.pixels[p + 3] = if bpp == 4 || bpp == 8 { png_sample(raw, at + bpp - 2) } else { 255 }
+            }
+            at += bpp
+            x += pass.dx
+        }
+        pos = end
+        y += pass.dy
+    }
+}
+
+priv fn decode_png16(bytes: [u8], caps: image.Caps) -> image.Image fails { image.Error } {
+    let header = image.inspect(bytes, caps)?
+    let w = header.w.to_u64()
+    let h = header.h.to_u64()
+    let bpp = header.channels.to_u64() * 2
+    let single = [PngPass { x: 0, y: 0, dx: 1, dy: 1 }]
+    let passes: [PngPass] = if bytes[28] == 0 { single[..] } else { ADAM7_PASSES[..] }
+    let expected: u64 = 0
+    for pass in passes {
+        if pass.x >= w || pass.y >= h { continue }
+        let cols = (w - pass.x + pass.dx - 1) / pass.dx
+        let rows = (h - pass.y + pass.dy - 1) / pass.dy
+        expected += (cols * bpp + 1) * rows
+    }
+    // The limit of image.png_decode.
+    if expected > 268_435_456 { fail .PixelLimit { w: header.w, h: header.h } }
+    let key = bytes[..0]
+    let idat = std.bytes.Bytes.new()
+    let at: u64 = 33
+    let chunks: u64 = 1
+    let started = false
+    let ended = false
+    while true {
+        chunks += 1
+        if chunks > caps.max_chunks { fail .Malformed }
+        let chunk = image.png_chunk(bytes, at)?
+        let name = bytes[at + 4..at + 8]
+        // Like image.png_decode, ignore a wrong checksum on a chunk that is skipped anyway.
+        if name[0] & 32 == 0 || name.eq(b"tRNS") { chunk.check_crc(bytes)? }
+        let end = at + 8 + std.bytes.load_u32_be(bytes, at).to_u64()
+        let data = bytes[at + 8..end]
+        at = end + 4
+        if name.eq(b"IDAT") {
+            if ended { fail .Malformed }
+            started = true
+            idat.push_bytes(data)
+        } else if name.eq(b"IEND") {
+            if !data.is_empty() || at != bytes.len() { fail .Malformed }
+            break
+        } else if started {
+            if name[0] & 32 == 0 || name.eq(b"tRNS") { fail .Malformed }
+            ended = true
+        } else if name.eq(b"tRNS") {
+            key = data
+        }
+    }
+    let raw = image.png.inflate_rows(idat, expected, caps.max_chunks)?
+    if raw.len() != expected { fail .Malformed }
+    let img = image.Image { w: header.w, h: header.h, pixels: Vec.filled(w * h * 4, 0) }
+    let pos: u64 = 0
+    for pass in passes { png16_pass(pass, bpp, key, mut raw, mut pos, mut img)? }
+    img
+}

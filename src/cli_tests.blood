@@ -1,0 +1,156 @@
+namespace bp730i
+
+/// What a command line left behind.
+priv struct CliRun { status: u8, out: Vec<u8>, err: str }
+
+/// Runs `args` with `input` on stdin, without child processes. No test here opens a connection.
+priv fn cli(args: [str], input: [u8]) -> CliRun needs { std.sys.Fs, std.sys.Net, Pdfium } fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Clock.Test } {
+        std.sys.Stdio.Capture.feed(input)
+        let status = run_cli(args)
+        CliRun { status, out: std.sys.Stdio.Capture.stdout_bytes(), err: std.sys.Stdio.Capture.stderr_text()? }
+    }
+}
+
+/// The status and error text of a command line that writes nothing to stdout.
+priv fn refusal(args: [str]) -> (u8, str) needs { std.sys.Net, Pdfium } fails { std.Malformed } {
+    provide { std.sys.MemFs } {
+        let r = cli(args, "")?
+        assert r.out.is_empty()
+        (r.status, r.err)
+    }
+}
+
+test "numbers read like JavaScript's Number" {
+    let cases: Vec<(str, f64)> = [("12", 12.0), ("1e1", 10.0), ("0x10", 16.0), ("0O17", 15.0), ("0b101", 5.0), (" 5 ", 5.0), ("\u{a0}5\u{feff}", 5.0), ("", 0.0), (".5", 0.5), ("5.", 5.0), ("+5", 5.0), ("-2.5", -2.5), ("-1E-2", -0.01)]
+    for (text, want) in cases {
+        assert js_number(text) == .Some(want)
+    }
+    for text in ["x", ".", "0x", "0xg", "0b2", "0o8", "+0x10", "-0x1", "1_0", "1e", "1e+", "inf", "nan", "infinity", "5 5", "5\u{85}", "-", "1.2.3", "--5"] {
+        assert js_number(text) is .None
+    }
+    assert js_number("-Infinity") == .Some(std.f64.NEG_INFINITY) && js_number("1e400") == .Some(std.f64.INFINITY)
+}
+
+test "options stand before and after positionals" {
+    let a = parse_arguments(["--size", "1x1", "print", "--gap=-3", "f", "--mirror", "--size=a=b", "--", "--gap", "-"])?
+    assert a.positionals == ["print", "f", "--gap", "-"]
+    assert a.values.get_cloned("size") == .Some("a=b") && a.values.get_cloned("gap") == .Some("-3") && !a.values.contains("mark")
+    assert a.flags.contains("mirror") && !a.flags.contains("photo")
+}
+
+test "wrong options are usage errors with Node's texts" {
+    provide { std.sys.Net.Live, Pdfium } {
+        let unknown = "To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- "
+        assert refusal(["feed", "--output", "-", "--bogus=1"])? == (2, "bp730i: Unknown option '--bogus'. $unknown\"--bogus\"\n")
+        assert refusal(["feed", "--output", "-", "-x"])? == (2, "bp730i: Unknown option '-x'. $unknown\"-x\"\n")
+        assert refusal(["feed", "--output", "-", "-hx"])? == (2, "bp730i: Unknown option 'x'. $unknown\"x\"\n")
+        assert refusal(["feed", "--output", "-", "--size"])? == (2, "bp730i: Option '--size <value>' argument missing\n")
+        assert refusal(["feed", "--output", "-", "--mirror=1"])? == (2, "bp730i: Option '--mirror' does not take an argument\n")
+        let negative = refusal(["feed", "--output", "-", "--mark-offset", "-2"])?
+        assert negative.0 == 2 && negative.1.contains("use '--mark-offset=-XYZ'")
+    }
+}
+
+test "wrong values are usage errors" {
+    provide { std.sys.Net.Live, Pdfium } {
+        for (option, value, message) in [
+            ("--darkness", "x", "--darkness expects a number, got \"x\""),
+            ("--darkness", " ", "--darkness expects a number, got \" \""),
+            ("--sensor", "x", "--sensor must be one of reflective, see-through, auto, got \"x\""),
+            ("--size", "100x", "--size expects WxL in mm, e.g. 100x150, got \"100x\""),
+            ("--mark-offset", "1", "--mark-offset needs --mark"),
+            ("--cut-every", "2", "--cut-every needs --mode cut"),
+        ] {
+            assert refusal(["settings", "--output", "-", option.clone(), value.clone()])? == (2, "bp730i: $message\n")
+        }
+        assert refusal(["print", "none", "--output", "-", "--threshold", "300.50"])? == (2, "bp730i: --threshold must be between 1 and 255, got 300.5\n")
+        assert refusal(["settings", "--output", "-"])? == (2, "bp730i: settings needs at least one setting flag\n")
+        assert refusal(["raw", "--output", "-"])? == (2, "bp730i: raw needs a file or -\n")
+        assert refusal(["no", "--output", "-"])? == (2, "bp730i: Unknown command \"no\". Run bp730i --help.\n")
+        assert refusal(["feed", "a", "b", "c", "--output", "-"])? == (2, "bp730i: Unexpected arguments: b c\n")
+    }
+}
+
+test "settings and pages are checked before the file is read" {
+    provide { std.sys.Net.Live, Pdfium } {
+        let settings = refusal(["print", "none", "--output", "-", "--darkness", "99", "--pages", "x"])?
+        assert settings.0 == 2 && settings.1.starts_with("bp730i: Invalid settings:\n  darkness ")
+        let pages = refusal(["print", "none", "--output", "-", "--pages", "0"])?
+        assert pages == (2, "bp730i: Invalid page range \"0\".\n")
+        assert refusal(["print", "none", "--output", "-"])? == (1, "bp730i: File not found: none\n")
+    }
+}
+
+test "queries need TCP" {
+    provide { std.sys.Net.Live, Pdfium } {
+        assert refusal(["status", "--output", "-"])? == (2, "bp730i: status needs --host: answers only come back over TCP. CUPS (USB) is one-way.\n")
+        assert refusal(["config", "--host", "127.0.0.1", "--dry-run"])? == (2, "bp730i: config cannot write to a file\n")
+        assert refusal(["version", "--host", "127.0.0.1", "--port", "0"])? == (2, "bp730i: --port must be between 1 and 65535, got 0\n")
+    }
+}
+
+test "output goes to stdout alone or to a file" {
+    provide { std.sys.MemFs, std.sys.Net.Live, Pdfium } {
+        let shown = cli(["feed", "--output", "-"], "")?
+        assert shown.status == 0 && shown.out == b"~S,FEED\r\n" && shown.err == ""
+        let written = cli(["self-test", "--dry-run"], "")?
+        assert written.status == 0 && written.out.is_empty() && written.err == "Sent 4 bytes to file self-test.ezpl\n"
+        assert std.sys.Fs.read("self-test.ezpl")? == b"~V\r\n"
+        // --output wins over --dry-run and --host.
+        assert cli(["feed", "--dry-run", "--host", "127.0.0.1", "--output", "o"], "")?.err == "Sent 9 bytes to file o\n"
+    }
+}
+
+test "raw passes binary data through unchanged" {
+    provide { std.sys.MemFs, std.sys.Net.Live, Pdfium } {
+        let data: Vec<u8> = [(i % 256).to_u8() for i in 0..100_000]
+        let r = cli(["raw", "-", "--output", "-"], data)?
+        assert r.status == 0 && r.out == data && r.err == ""
+        std.sys.Fs.write("job", data)?
+        assert cli(["raw", "job", "--output", "-"], "")?.out == data
+        assert cli(["raw", "none", "--output", "-"], "")?.err == "bp730i: ENOENT: no such file or directory, open 'none'\n"
+    }
+}
+
+test "a size without a media flag means a 2 mm gap" {
+    let a = parse_arguments(["--mode", "cut"])?
+    let size = parse_size(" 99.5X100 ")?
+    let with_size = parse_settings(a, .Some(size))?
+    assert with_size.sensing == .Some(.Gap(2.0)) && with_size.width_mm == .Some(99.5) && with_size.post_print == .Some(.Cut(1.0))
+    assert parse_settings(a, .None)?.sensing is .None
+    let mark = parse_arguments(["--mark", "3", "--mark-offset=-2"])?
+    assert parse_settings(mark, .Some(size))?.sensing == .Some(.BlackMark { mark_mm: 3.0, offset_mm: -2.0 })
+}
+
+test "photo changes the default dithering only" {
+    assert parse_image(parse_arguments(["--photo"])?)?.dither is .Ordered
+    assert parse_image(parse_arguments(["--photo", "--dither", "threshold"])?)?.dither is .Threshold
+    assert parse_image(parse_arguments([])?)? == ImageOptions {}
+}
+
+test "job names come from the file name" {
+    for (path, name, stem) in [("a/b.c.pdf", "b.c.pdf", "b.c"), ("x", "x", "x"), (".png", ".png", ""), ("d//a.", "a.", "a."), ("dir.d/x/", "x", "x")] {
+        assert base_name(path) == name && stem_of(name) == stem
+    }
+}
+
+test "setup --dry-run only shows the commands" {
+    provide { std.sys.MemFs, std.sys.Net.Live, Pdfium } {
+        // Without --dry-run the first command is tried, and std.sys.Process.Test refuses it.
+        let tried = cli(["setup", "--uri", "usb://x"], "")?
+        assert tried.status == 1 && tried.err.contains("Cannot run lpadmin")
+        let r = cli(["setup", "--dry-run", "--uri", "usb://x", "--queue", "a b", "--ppd", "P"], "")?
+        assert r.status == 0 && r.out.is_empty()
+        assert r.err == "$ lpadmin -p a b -E -v usb://x -P P -D Labelident BP730i (raw)\n$ cupsenable a b\n$ cupsaccept a b\n"
+    }
+}
+
+test "help goes to stdout" {
+    provide { std.sys.MemFs, std.sys.Net.Live, Pdfium } {
+        let help = cli(["--help"], "")?
+        assert help.status == 0 && help.err == "" && help.out == cli([], "")?.out && help.out == cli(["feed", "-h"], "")?.out
+        let text = std.text.from_utf8(help.out)?
+        assert text.starts_with("bp730i: driverless printing") && text.ends_with("decoded from the job\n\n")
+    }
+}

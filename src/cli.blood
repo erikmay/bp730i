@@ -1,0 +1,493 @@
+/// The command line: option parsing, commands and messages.
+namespace bp730i
+
+// The 100 x 150 mm shipping label roll with 2 mm gaps that this printer runs most of the time.
+priv const DEFAULT_WIDTH_MM: f64 = 100.0
+priv const DEFAULT_LENGTH_MM: f64 = 150.0
+priv const DEFAULT_GAP_MM: f64 = 2.0
+
+/// How long a printer may stay silent before its answer counts as complete.
+priv const ANSWER_QUIET_MS: u64 = 1500
+
+priv const HELP: str = """
+    bp730i: driverless printing for the Labelident BP730i (Godex RT730i)
+
+    Usage:
+      bp730i print <file.pdf|png|jpg> [options]   Print a PDF (all pages or --pages) or an image
+      bp730i settings [options]                   Send media and print settings only (the printer stores them)
+      bp730i calibrate | feed | cancel | self-test | reset
+      bp730i status | config | version            Ask the printer (needs --host, TCP 9100)
+      bp730i raw <file|->                         Send a file of printer commands unchanged
+      bp730i setup [--queue NAME] [--uri URI]     Create the raw CUPS queue (macOS)
+
+    All commands use EZPL. If the printer ignores every job (only the display reacts), it is
+    locked to another command language: switch it off and on. See "Language lock" in the README.
+    To stop a job, use "bp730i reset". Do not cancel a running job in CUPS: the printer keeps the
+    half-received image and prints the next job as garbage.
+
+    Label and media (mm):
+      --size WxL            Label width x length (default 100x150 for print)
+      --gap MM              Gap media with this gap (default media type, 2 mm)
+      --mark MM             Black-mark media with this mark width
+      --mark-offset MM      Mark to top-of-form distance; negative = inside the mark
+                            (write negative values as --mark-offset=-2)
+      --continuous MM       Continuous media with this extra feed after each label (0 for none)
+      --sensor TYPE         reflective | see-through | auto
+      --method TYPE         dt (direct thermal) | tt (thermal transfer)
+      --darkness N          0..19
+      --speed N             2..5 inches per second
+      --mode MODE           tear | peel | cut | batch-cut
+      --cut-every N         With --mode cut: cut after every N labels (default 1)
+      --stop MM             Stop position after print, 0..40 (tear 12-16, cutter 28-30)
+      --home-x MM           Printer left margin (^R)
+      --home-y MM           Printer vertical offset (~Q)
+      --mirror, --inverse   Mirror or invert the whole label
+
+    Image:
+      --pages RANGE         PDF pages: 2, 2-4, 3- (default: all)
+      --scale MODE          fit | fill | none (default fit)
+      --rotate DEG          auto | 0 | 90 | 180 | 270 (default auto: turn landscape pages
+                            on a portrait label by 90 degrees, and the reverse)
+      --dither MODE         threshold | floyd-steinberg | ordered (default threshold)
+      --photo               For photos: stretch contrast, lighten midtones against dot gain,
+                            and use ordered dithering unless --dither is given
+      --threshold N         1..255, gray level that prints black below it (default 128)
+      --offset-x MM, --offset-y MM   Move the image on the label
+      --copies N            Copies of each page (default 1)
+
+    Output:
+      --queue NAME          CUPS queue (default BP730i_RAW)
+      --host HOST           Send over TCP instead of CUPS
+      --port N              TCP port (default 9100)
+      --output FILE         Write the job to a file instead (- = stdout). Nothing is sent.
+      --dry-run             Same as --output, to <name>.ezpl in the current directory
+      --preview DIR         Also write one PNG per label, decoded from the job
+
+    """
+
+/// The command line itself is wrong.
+@derive(Eq, Show)
+pub struct UsageError { pub message: str }
+
+priv const VALUE_OPTIONS: [str; 29] = [
+    "size", "gap", "mark", "mark-offset", "continuous", "sensor", "method", "darkness", "speed", "mode",
+    "cut-every", "stop", "home-x", "home-y", "pages", "scale", "rotate", "dither", "threshold", "offset-x",
+    "offset-y", "copies", "queue", "host", "port", "output", "preview", "uri", "ppd",
+]
+priv const FLAG_OPTIONS: [str; 5] = ["mirror", "inverse", "photo", "dry-run", "help"]
+
+/// A parsed command line. The last value of a repeated option counts.
+priv struct Arguments {
+    values: Map<str, str> = Map.new(),
+    flags: Set<str> = Set.new(),
+    positionals: Vec<str> = [],
+}
+
+priv fn Arguments.value(a: Arguments, key: str) -> Option<str> { a.values.get_cloned(key) }
+
+priv fn Arguments.has(a: Arguments, key: str) -> bool { a.values.contains(key) }
+
+priv fn Arguments.flag(a: Arguments, key: str) -> bool { a.flags.contains(key) }
+
+priv fn unknown_option(name: str) -> UsageError {
+    UsageError { message: "Unknown option '$name'. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- \"$name\"" }
+}
+
+/// Splits the command line by the rules, and with the messages, of Node's `parseArgs` in strict mode.
+priv fn parse_arguments(args: [str]) -> Arguments fails { UsageError } {
+    let parsed = Arguments {}
+    let at: u64 = 0
+    while at < args.len() {
+        let arg = args[at]
+        at += 1
+        if arg == "--" {
+            for rest in args[at..] { parsed.positionals.push(rest.clone()) }
+            break
+        }
+        if arg == "-" || !arg.starts_with("-") {
+            parsed.positionals.push(arg.clone())
+        } else if arg.starts_with("--") {
+            at = parse_long_option(mut parsed, args, at)?
+        } else {
+            parse_short_options(mut parsed, arg)?
+        }
+    }
+    parsed
+}
+
+/// Parses the `--` option before `next` and answers where the following argument starts.
+priv fn parse_long_option(mut parsed: Arguments, args: [str], next: u64) -> u64 fails { UsageError } {
+    let arg = args[next - 1]
+    // As in Node, a `=` right after the dashes belongs to the name.
+    let equals = arg.find_from("=", 3) ?? arg.len()
+    let name = arg[2..equals].clone()
+    if std.slice.any(FLAG_OPTIONS, { option => option == name }) {
+        if equals < arg.len() {
+            let shown = if name == "help" { "-h, --help" } else { "--$name" }
+            fail UsageError { message: "Option '$shown' does not take an argument" }
+        }
+        let _ = parsed.flags.insert(name)
+        return next
+    }
+    if !std.slice.any(VALUE_OPTIONS, { option => option == name }) { fail unknown_option("--$name") }
+    if equals < arg.len() {
+        parsed.values.insert(name, arg[equals + 1..].clone())
+        return next
+    }
+    if next >= args.len() { fail UsageError { message: "Option '--$name <value>' argument missing" } }
+    let value = args[next]
+    if value.len() > 1 && value.starts_with("-") {
+        fail UsageError { message: "Option '--$name' argument is ambiguous.\nDid you forget to specify the option argument for '--$name'?\nTo specify an option argument starting with a dash use '--$name=-XYZ'." }
+    }
+    parsed.values.insert(name, value.clone())
+    next + 1
+}
+
+/// Parses `-h`, the only short option, alone or in a group.
+priv fn parse_short_options(mut parsed: Arguments, arg: str) fails { UsageError } {
+    let letters = [c for c in arg[1..].chars()]
+    for c in letters {
+        if c == 'h' {
+            let _ = parsed.flags.insert("help")
+            continue
+        }
+        let name = if letters.len() == 1 { "-" } else { "" }
+        name.push_scalar(c)
+        fail unknown_option(name)
+    }
+}
+
+/// `s` as JavaScript's `trim` leaves it.
+priv fn js_trim(s: str) -> str { s.trim_matches(RANGE_SPACE) }
+
+/// `text` as JavaScript's `Number(text)` reads it. `.None` is NaN.
+priv fn js_number(text: str) -> Option<f64> {
+    let s = js_trim(text)
+    if s.is_empty() { return .Some(0.0) }
+    if s.starts_with("0x") || s.starts_with("0X") { return radix_number(s[2..], 16) }
+    if s.starts_with("0o") || s.starts_with("0O") { return radix_number(s[2..], 8) }
+    if s.starts_with("0b") || s.starts_with("0B") { return radix_number(s[2..], 2) }
+    let negative = s.starts_with("-")
+    let unsigned = if negative || s.starts_with("+") { s[1..].clone() } else { s }
+    let n = if unsigned == "Infinity" {
+        std.f64.INFINITY
+    } else if unsigned.starts_with(".") || (!unsigned.is_empty() && std.text.is_ascii_digit(unsigned.byte(0))) {
+        // The first character rules out "inf" and "nan", which `parse_f64` would accept.
+        std.num.parse_f64(unsigned) catch { std.Malformed { .. } => return .None }
+    } else {
+        return .None
+    }
+    .Some(if negative { -n } else { n })
+}
+
+priv fn radix_number(digits: str, radix: u32) -> Option<f64> {
+    if digits.is_empty() { return .None }
+    let n: f64 = 0.0
+    for c in digits.chars() {
+        let digit: u32 = match c {
+            d if d >= '0' && d <= '9' => d - '0',
+            d if d >= 'a' && d <= 'f' => d - 'a' + 10,
+            d if d >= 'A' && d <= 'F' => d - 'A' + 10,
+            _ => radix,
+        }
+        if digit >= radix { return .None }
+        n = n * radix.to_f64() + digit.to_f64()
+    }
+    .Some(n)
+}
+
+/// The number given for `key`.
+priv fn Arguments.number(a: Arguments, key: str) -> Option<f64> fails { UsageError } {
+    let .Some(raw) = a.value(key) else { return .None }
+    if !js_trim(raw).is_empty() && js_number(raw) is .Some(n) && n.is_finite() { return .Some(n) }
+    fail UsageError { message: "--$key expects a number, got \"$raw\"" }
+}
+
+priv fn Arguments.number_in(a: Arguments, key: str, min: f64, max: f64) -> Option<f64> fails { UsageError } {
+    let .Some(n) = a.number(key)? else { return .None }
+    if n < min || n > max {
+        fail UsageError { message: "--$key must be between ${validate_js_format_f64(min)} and ${validate_js_format_f64(max)}, got ${validate_js_format_f64(n)}" }
+    }
+    .Some(n)
+}
+
+/// The value that the word given for `key` stands for.
+priv fn Arguments.choice<T: std.Copy>(a: Arguments, key: str, allowed: [(str, T)]) -> Option<T> fails { UsageError } {
+    let .Some(raw) = a.value(key) else { return .None }
+    for option in allowed {
+        if option.0 == raw { return .Some(option.1) }
+    }
+    let names = [option.0.clone() for option in allowed]
+    fail UsageError { message: "--$key must be one of ${std.text.join(names, ", ")}, got \"$raw\"" }
+}
+
+@derive(Copy)
+priv struct LabelSize { width_mm: f64, length_mm: f64 }
+
+priv fn parse_size(raw: str) -> LabelSize fails { UsageError } {
+    let sides = std.text.ascii_lower_str(js_trim(raw)).split("x")
+    if sides.len() == 2 && is_plain_decimal(sides[0]) && is_plain_decimal(sides[1]) {
+        LabelSize { width_mm: js_number(sides[0]) ?? 0.0, length_mm: js_number(sides[1]) ?? 0.0 }
+    } else {
+        fail UsageError { message: "--size expects WxL in mm, e.g. 100x150, got \"$raw\"" }
+    }
+}
+
+/// Whether `s` is digits with an optional fraction: no sign, exponent or bare dot.
+priv fn is_plain_decimal(s: str) -> bool {
+    let parts = s.split(".")
+    if parts.len() > 2 { return false }
+    for part in parts {
+        if part.is_empty() { return false }
+        for c in part.chars() {
+            if c < '0' || c > '9' { return false }
+        }
+    }
+    true
+}
+
+priv fn parse_sensing(a: Arguments) -> Option<MediaSensing> fails { UsageError } {
+    let given = [key.clone() for key in ["gap", "mark", "continuous"] if a.has(key)]
+    if given.len() > 1 { fail UsageError { message: "Use only one of --gap, --mark, --continuous" } }
+    if a.has("mark-offset") && !a.has("mark") { fail UsageError { message: "--mark-offset needs --mark" } }
+    if a.number("mark")? is .Some(mark_mm) {
+        return .Some(.BlackMark { mark_mm, offset_mm: a.number("mark-offset")? ?? 0.0 })
+    }
+    if a.number("continuous")? is .Some(feed_mm) { return .Some(.Continuous(feed_mm)) }
+    if a.number("gap")? is .Some(gap_mm) { return .Some(.Gap(gap_mm)) }
+    .None
+}
+
+priv fn parse_post_print(a: Arguments) -> Option<PostPrint> fails { UsageError } {
+    let mode = a.choice<PostPrint>("mode", [("tear", .Tear), ("peel", .Peel), ("cut", .Cut(1.0)), ("batch-cut", .BatchCut)])?
+    let cuts = mode is .Some(.Cut(_))
+    if a.has("cut-every") && !cuts { fail UsageError { message: "--cut-every needs --mode cut" } }
+    if a.number("cut-every")? is .Some(every) { return .Some(.Cut(every)) }
+    mode
+}
+
+/// A label size without a media flag means gap media with the default gap.
+priv fn parse_settings(a: Arguments, size: Option<LabelSize>) -> PrintSettings fails { UsageError } {
+    let by_size: Option<MediaSensing> = if size is .Some(_) { .Some(.Gap(DEFAULT_GAP_MM)) } else { .None }
+    let sensing = parse_sensing(a)?
+    let method = a.choice<PrintMethod>("method", [("dt", .DirectThermal), ("tt", .ThermalTransfer)])?
+    // Fields are read in this order, so the first wrong option is the one reported.
+    PrintSettings {
+        width_mm: if size is .Some(s) { .Some(s.width_mm) } else { .None },
+        length_mm: if size is .Some(s) { .Some(s.length_mm) } else { .None },
+        sensing: if sensing is .Some(_) { sensing } else { by_size },
+        method,
+        sensor: a.choice<SensorType>("sensor", [("reflective", .Reflective), ("see-through", .SeeThrough), ("auto", .Auto)])?,
+        darkness: a.number("darkness")?,
+        speed_ips: a.number("speed")?,
+        post_print: parse_post_print(a)?,
+        stop_position_mm: a.number("stop")?,
+        home_x_mm: a.number("home-x")?,
+        home_y_mm: a.number("home-y")?,
+        mirror: a.flag("mirror"),
+        inverse: a.flag("inverse"),
+    }
+}
+
+priv fn parse_image(a: Arguments) -> ImageOptions fails { UsageError } {
+    let photo = a.flag("photo")
+    ImageOptions {
+        scale: a.choice<ScaleMode>("scale", [("fit", .Fit), ("fill", .Fill), ("none", .None)])? ?? .Fit,
+        rotate: a.choice<Rotation>("rotate", [("auto", .Auto), ("0", .R0), ("90", .R90), ("180", .R180), ("270", .R270)])? ?? .Auto,
+        dither: a.choice<Dither>("dither", [("threshold", .Threshold), ("floyd-steinberg", .FloydSteinberg), ("ordered", .Ordered)])? ?? (if photo { .Ordered } else { .Threshold }),
+        threshold: a.number_in("threshold", 1.0, 255.0)? ?? 128.0,
+        offset_x_dots: mm_to_dots(a.number("offset-x")? ?? 0.0),
+        offset_y_dots: mm_to_dots(a.number("offset-y")? ?? 0.0),
+        photo,
+    }
+}
+
+priv fn parse_port(a: Arguments) -> u16 fails { UsageError, TransportError } {
+    let port = a.number_in("port", 1.0, 65535.0)? ?? DEFAULT_TCP_PORT.to_f64()
+    if port != port.floor() {
+        fail TransportError { message: "SocketOptions.port must be an integer (received ${validate_js_format_f64(port)})" }
+    }
+    port.to_u16()
+}
+
+priv fn transport_for(a: Arguments, default_file: str) -> Transport fails { UsageError, TransportError } {
+    if a.value("output") is .Some(path) { return .File(path) }
+    if a.flag("dry-run") { return .File(default_file.clone()) }
+    if a.value("host") is .Some(host) { return .Tcp { host, port: parse_port(a)? } }
+    .Cups(a.value("queue") ?? DEFAULT_QUEUE)
+}
+
+/// What the commands use of the machine.
+pub bundle CommandServices = { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live }
+
+priv fn deliver(t: Transport, data: [u8], title: str) needs { CommandServices } fails { TransportError } {
+    send(t, data, title)?
+    if t != .File("-") { std.sys.Stdio.eprintln("Sent ${data.len()} bytes to ${t.describe()}") }
+}
+
+/// Prints `text` for a reader. One that has gone away, such as `head`, is no error.
+priv fn show_text(text: str) needs { CommandServices } fails { TransportError } {
+    try { std.sys.Stdio.write_out_no_sigpipe("$text\n")? } catch {
+        std.sys.IoError { kind: .BrokenPipe, .. } => return,
+        e => fail system_error(e, "write"),
+    }
+}
+
+/// The last part of `path`, ignoring slashes at the end.
+priv fn base_name(path: str) -> str {
+    let trimmed = path.trim_matches("/")
+    let slash = trimmed.rfind("/") catch { NotFound { .. } => return trimmed }
+    trimmed[slash + 1..].clone()
+}
+
+/// `name` without its extension. A name that is only an extension gives "".
+priv fn stem_of(name: str) -> str {
+    let dot = name.rfind(".") catch { NotFound { .. } => return name.clone() }
+    if dot + 1 == name.len() { name.clone() } else { name[..dot].clone() }
+}
+
+priv fn write_previews(dir: str, stem: str, pages: [Bitmap]) needs { CommandServices } fails { TransportError, RenderError } {
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { kind, .. } => {
+            let shown: std.sys.IoKind = if dir.is_empty() {
+                .NotFound
+            } else if kind is .Exists && !(std.sys.Fs.exists(dir) ?? false) {
+                // A file stands where a parent directory should be.
+                .NotDir
+            } else {
+                kind
+            }
+            fail system_error(std.sys.io(shown, dir), "mkdir")
+        },
+    }
+    for i in 0..pages.len() {
+        let path = std.path.normalize(std.path.join(dir, "$stem-${i + 1}.png"))
+        write_file(path, bitmap_to_png(pages[i])?)?
+        std.sys.Stdio.eprintln("Preview $path (${pages[i].width}x${pages[i].height} dots)")
+    }
+}
+
+/// Runs the command line `args`. Settings and page ranges are checked before any file is read.
+priv fn run_command(args: [str]) needs { CommandServices, Pdfium } fails { UsageError, SettingsError, RenderError, TransportError } {
+    let a = parse_arguments(args)?
+    let command = a.positionals.get_cloned(0) ?? "help"
+    if a.flag("help") || command == "help" {
+        show_text(HELP)?
+        return
+    }
+    if a.positionals.len() > 2 {
+        fail UsageError { message: "Unexpected arguments: ${std.text.join(a.positionals.slice(2, a.positionals.len()), " ")}" }
+    }
+    let file = a.positionals.get_cloned(1) ?? ""
+    match command {
+        "print" => print_file(a, file)?,
+        "settings" => send_settings(a)?,
+        "calibrate" => send_control(a, .Calibrate)?,
+        "feed" => send_control(a, .Feed)?,
+        "cancel" => send_control(a, .Cancel)?,
+        "self-test" => send_control(a, .SelfTest)?,
+        "reset" => send_control(a, .Reset)?,
+        "status" => ask(a, .Status)?,
+        "config" => ask(a, .Config)?,
+        "version" => ask(a, .Version)?,
+        "raw" => send_raw(a, file)?,
+        "setup" => set_up_queue(a)?,
+        _ => fail UsageError { message: "Unknown command \"$command\". Run bp730i --help." },
+    }
+}
+
+priv fn print_file(a: Arguments, file: str) needs { CommandServices, Pdfium } fails { UsageError, SettingsError, RenderError, TransportError } {
+    if file.is_empty() { fail UsageError { message: "print needs a file" } }
+    let size = match a.value("size") {
+        .Some(raw) => parse_size(raw)?,
+        .None => LabelSize { width_mm: DEFAULT_WIDTH_MM, length_mm: DEFAULT_LENGTH_MM },
+    }
+    let settings = parse_settings(a, .Some(size))?
+    let copies = a.number("copies")? ?? 1.0
+    validate_settings(settings, copies)?
+    let range: Option<PageRange> = match a.value("pages") {
+        .Some(spec) => .Some(parse_page_range(spec) catch { RenderError { message } => fail UsageError { message } }),
+        .None => .None,
+    }
+    let pages = render_labels(file, size.width_mm, size.length_mm, parse_image(a)?, range)?
+    let data = encode_job(settings, pages, copies)?
+    let name = base_name(file)
+    let stem = stem_of(name)
+    if a.value("preview") is .Some(dir) { write_previews(dir, stem, decode_graphics(data))? }
+    deliver(transport_for(a, "$stem.ezpl")?, data, name)?
+}
+
+priv fn send_settings(a: Arguments) needs { CommandServices } fails { UsageError, SettingsError, TransportError } {
+    if !a.has("size") && (a.has("gap") || a.has("mark") || a.has("continuous")) {
+        fail UsageError { message: "--gap, --mark and --continuous need --size" }
+    }
+    if a.flag("mirror") || a.flag("inverse") { fail UsageError { message: "--mirror and --inverse apply only to print" } }
+    let size: Option<LabelSize> = match a.value("size") {
+        .Some(raw) => .Some(parse_size(raw)?),
+        .None => .None,
+    }
+    let settings = parse_settings(a, size)?
+    if settings == (PrintSettings {}) { fail UsageError { message: "settings needs at least one setting flag" } }
+    let data = encode_settings(settings)?
+    deliver(transport_for(a, "settings.ezpl")?, data, "settings")?
+}
+
+priv fn send_control(a: Arguments, control: Control) needs { CommandServices } fails { UsageError, TransportError } {
+    deliver(transport_for(a, "${control.name()}.ezpl")?, control.command(), control.name())?
+}
+
+priv fn ask(a: Arguments, query: Query) needs { CommandServices } fails { UsageError, TransportError } {
+    let name = query.name()
+    let .Some(host) = a.value("host") else {
+        fail UsageError { message: "$name needs --host: answers only come back over TCP. CUPS (USB) is one-way." }
+    }
+    if a.has("output") || a.flag("dry-run") { fail UsageError { message: "$name cannot write to a file" } }
+    let answer = exchange(host, parse_port(a)?, query.command(), ANSWER_QUIET_MS)?
+    if answer.is_empty() {
+        std.sys.Stdio.eprintln("No answer within the timeout.")
+        return
+    }
+    show_text(describe_reply(query, std.text.from_windows_1252(answer)))?
+}
+
+priv fn send_raw(a: Arguments, file: str) needs { CommandServices } fails { UsageError, TransportError } {
+    if file.is_empty() { fail UsageError { message: "raw needs a file or -" } }
+    let data = std.bytes.Bytes.new()
+    if file == "-" {
+        try { data = std.sys.Stdio.read_all_bytes(std.u64.MAX)? } catch { e => fail system_error(e, "read") }
+    } else {
+        try { std.sys.Fs.read_into(file, mut data)? } catch {
+            std.sys.IoError { kind: .IsDir, .. } => fail TransportError { message: "Directories cannot be read like files" },
+            e => fail system_error(e, "open"),
+        }
+    }
+    deliver(transport_for(a, "raw.out")?, data, "raw")?
+}
+
+priv fn set_up_queue(a: Arguments) needs { CommandServices } fails { TransportError } {
+    let commands = queue_setup_commands(QueueSetup {
+        queue: a.value("queue") ?? DEFAULT_QUEUE,
+        uri: a.value("uri"),
+        ppd: a.value("ppd") ?? MACOS_GENERIC_PPD,
+    })?
+    for command in commands {
+        std.sys.Stdio.eprintln("$ ${std.text.join(command, " ")}")
+        if a.flag("dry-run") { continue }
+        if run_inherited(command)? != 0 { fail TransportError { message: "${command[0]} failed. Try again with sudo." } }
+    }
+}
+
+/// Runs the command line `args` and answers the exit status: 0, 1 for a failure, 2 for wrong options or settings.
+pub fn run_cli(args: [str]) -> u8 needs { CommandServices, Pdfium } {
+    let failed: (str, u8) = try {
+        run_command(args)?
+        return 0
+    } catch {
+        UsageError { message } => (message, 2),
+        SettingsError { message } => (message, 2),
+        RenderError { message } => (message, 1),
+        TransportError { message } => (message, 1),
+    }
+    std.sys.Stdio.eprintln("bp730i: ${failed.0}")
+    failed.1
+}

@@ -1,0 +1,69 @@
+/// The hashes come from the TypeScript version, which rendered with PDFium as WebAssembly.
+namespace bp730i
+
+priv fn describe_pages(pages: [GrayImage]) -> Vec<str> {
+    ["${p.width}x${p.height} ${std.enc.hex_32(std.crypto.sha256(p.data))}" for p in pages]
+}
+
+priv fn render_error(bytes: [u8], pages: Option<PageRange>) -> str needs { Pdfium } {
+    try { let _ = render_pdf(bytes, pages)?; "" } catch { RenderError { message } => message }
+}
+
+test "renders text, bars and gray steps like the WebAssembly build" {
+    provide { Pdfium } {
+        assert describe_pages(render_pdf(bp730i.sample_pdf.render(), .None)?) == [
+        "1182x1772 68d468a9e81b649115dde5ad231dfca83f427b2374851b91997a8e4f189abc10",
+        "1182x1772 837b84344670671fd3c014d0919745a381f6580e7bda5ab551936106757a5b60",
+        ]
+    }
+}
+
+/// Rotated and cropped pages, an annotation, fonts that are missing from the file, a page below 1 mm and A4.
+test "renders page boxes, rotation and annotations like the WebAssembly build" {
+    provide { Pdfium, std.sys.SystemFs } {
+        assert describe_pages(render_pdf(std.sys.Fs.read("src/fixtures/pages.pdf")?, .None)?) == [
+        "625x292 63b14fbfd712df05d33e00534b451b05af256ea4f583808820a2543e2a9a9d00",
+        "292x625 bf0fa2328980a5237f4d283c40ab7f11f1489bdd3ae2467a5bf917751c203ade",
+        "625x292 ced53b8150d45fee9139d92cc8d62efdeef1e5f61bebb45bd17e88bda7f9b4d3",
+        "460x230 348d66389a3f1c2bb02c198bf37dc77a954a2bd059e3745feea5f498fc74f7c1",
+        "1265x1814 bbd238dc478dabdbcd10e7c5f160e6031dd8deff2fe6fb3a20ffc525a616cb6b",
+        "3x3 71e232cc415bd8287fbb8bf93937d2bab92359c70ca6694f2804effffffa8c68",
+        "2481x3508 65ad017dc12c16507d4493c58044781a029068666ef147d557c899aa2bd077ac",
+        ]
+    }
+}
+
+test "renders only the pages asked for" {
+    provide { Pdfium } {
+        let pdf = bp730i.sample_pdf.render()
+        let all = render_pdf(pdf, .None)?
+        assert render_pdf(pdf, .Some(PageRange { first: 2 }))?[0] == all[1]
+        assert render_pdf(pdf, .Some(PageRange { first: 1, last: .Some(1) }))?.len() == 1
+        assert render_pdf(pdf, .Some(PageRange { first: 2, last: .Some(9) }))?.len() == 1
+    }
+}
+
+test "reports broken files and page ranges outside the document" {
+    provide { Pdfium } {
+        assert render_error(b"%PDF-1.4\ngarbage\n", .None) == "Cannot open the PDF (PDFium error 3)."
+        assert render_error([], .None) == "Cannot open the PDF (PDFium error 3)."
+        assert render_error(bp730i.sample_pdf.render(), .Some(PageRange { first: 3 }))
+            == "No pages to print: the PDF has 2 page(s). Check the page range."
+    }
+}
+
+/// A PDF with one empty page.
+priv fn page_of(width: str, height: str) -> str {
+    "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 $width $height]>>endobj\ntrailer<</Root 1 0 R>>\n"
+}
+
+test "refuses pages too large to render" {
+    provide { Pdfium } {
+        assert render_pdf(page_of("72", "144"), .None)?[0].height == 600
+        // Beyond 64 bits, beyond 32 bits in one direction only, and beyond any sensible amount of memory.
+        for (width, height) in [("10000000000", "10000000000"), ("99999999999999999999999999999999999999999", "9"), ("1030792256", "0.24"), ("12000", "12000")] {
+            assert render_error(page_of(width, height), .None) == "PDF page 1 is too large to render."
+        }
+        assert render_error(page_of("72", "72"), .Some(PageRange { first: 0 })).starts_with("No pages to print")
+    }
+}

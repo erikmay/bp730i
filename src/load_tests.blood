@@ -1,0 +1,101 @@
+namespace bp730i
+
+test "page ranges use one-based inclusive ends and allow an open end" {
+    assert parse_page_range("  03\n")? == PageRange { first: 3, last: .Some(3) }
+    assert parse_page_range("\u{feff}2-5\u{3000}")? == PageRange { first: 2, last: .Some(5) }
+    assert parse_page_range("4-")? == PageRange { first: 4 }
+    for spec in ["", "-3", "2--", "2- 3", "2-3-4", "1.5", "+2", " ١ "] {
+        assert (try parse_page_range(spec)).err() ==
+            .Some(RenderError { message: "Invalid page range \"$spec\". Use N, N-M, or N-." })
+    }
+    for spec in ["0", "00-", "2-1", " 1-0 "] {
+        assert (try parse_page_range(spec)).err() == .Some(RenderError { message: "Invalid page range \"$spec\"." })
+    }
+}
+
+test "missing, empty, unsupported and corrupt files fail with a render error" {
+    provide { std.sys.MemFs, Pdfium } {
+        assert (try load_pages("absent", .None)).err() == .Some(RenderError { message: "File not found: absent" })
+        let unsupported = Option.Some(RenderError { message: "Unsupported input. Use PDF, PNG or JPEG." })
+        std.sys.Fs.write("empty", [])?
+        assert (try load_pages("empty", .None)).err() == unsupported
+        std.sys.Fs.write("other.png", b"GIF89a")?
+        assert (try load_pages("other.png", .Some(PageRange { first: 3 }))).err() == unsupported
+        std.sys.Fs.write("png", b"\x89PNG")?
+        std.sys.Fs.write("jpeg", b"\xff\xd8")?
+        std.sys.Fs.write("pdf", b"%PDF-1.4\nbroken")?
+        for name in ["png", "jpeg", "pdf"] { assert (try load_pages(name, .None)).is_err() }
+    }
+}
+
+priv fn fixture_gray(name: str) -> Vec<u8> needs { std.sys.Fs, Pdfium } fails { RenderError } {
+    let pages = load_pages("src/fixtures/$name.png", .None)?
+    pages[0].data.clone()
+}
+
+test "PNG samples match pngjs after flattening onto white" {
+    provide { std.sys.SystemFs, Pdfium } {
+        // Each fixture is 5 x 3 with split IDAT. Gray is 4-bit with tRNS.
+        assert fixture_gray("gray")? == [255, 238, 204, 34, 238, 34, 255, 255, 153, 204, 119, 17, 204, 187, 255]
+        assert fixture_gray("rgba")? == [161, 156, 130, 253, 137, 110, 210, 219, 212, 217, 168, 246, 252, 254, 130]
+        // Adam7 interlacing with a 2-bit transparent palette, 16-bit gray
+        // plus alpha, and 16-bit truecolor with a transparent key.
+        assert fixture_gray("palette")? == [156, 156, 253, 156, 156, 232, 156, 255, 253, 232, 232, 232, 253, 253, 232]
+        assert fixture_gray("gray-alpha")? == [129, 255, 122, 184, 232, 125, 220, 249, 208, 125, 75, 196, 227, 186, 81]
+        assert fixture_gray("rgb")? == [255, 79, 129, 191, 69, 198, 202, 135, 190, 154, 68, 70, 120, 147, 74]
+    }
+}
+
+/// Puts `chunk` right after the header of a PNG.
+priv fn with_first_chunk(png: [u8], chunk: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(png[..33])
+    out.push_bytes(chunk)
+    out.push_bytes(png[33..])
+    out.into_vec()
+}
+
+test "16-bit PNG chunks are checked like those of other PNGs" {
+    provide { std.sys.SystemFs, Pdfium } {
+        for name in ["rgb", "gray"] {
+            let png = std.sys.Fs.read("src/fixtures/$name.png")?
+            // A skipped text chunk may have a wrong checksum.
+            assert decode_picture(with_first_chunk(png, b"\0\0\0\0tEXtabcd"), true)?.pixels == decode_picture(png, true)?.pixels
+            // An empty first IDAT still starts the image data, so the tRNS after it is out of place.
+            assert (try decode_picture(with_first_chunk(png, b"\0\0\0\0IDAT\x35\xaf\x06\x1e"), true)).is_err()
+        }
+    }
+}
+
+test "labels longer than the printer allows are refused" {
+    provide { std.sys.SystemFs, Pdfium } {
+        for length in [762.1f64, 1e18, std.f64.INFINITY, std.f64.NAN] {
+            assert (try render_labels("src/fixtures/rgba.png", 100.0, length, ImageOptions {}, .None)).err() ==
+                .Some(RenderError { message: "A label can be at most 762 mm long." })
+        }
+    }
+}
+
+test "image page ranges accept 1 and 1- and render at most the print head width" {
+    provide { std.sys.SystemFs, Pdfium } {
+        let path = "src/fixtures/rgba.png"
+        for spec in ["2", "1-2"] {
+            let pages = parse_page_range(spec)?
+            assert (try load_pages(path, .Some(pages))).err() ==
+                .Some(RenderError { message: "Page ranges apply only to PDF input." })
+        }
+        let one = load_pages(path, .Some(parse_page_range("1")?))?
+        assert one.len() == 1 && one[0].width == 5 && one[0].height == 3
+        let labels = render_labels(path, 106.0, 3.0, ImageOptions {}, .Some(parse_page_range("1-")?))?
+        assert labels.len() == 1 && labels[0].width == 1248 && labels[0].height == 35
+    }
+}
+
+test "JPEG is detected from its signature" {
+    provide { std.sys.MemFs, Pdfium } {
+        let img = image.Image { w: 1, h: 1, pixels: [0, 0, 0, 255] }
+        std.sys.Fs.write("pixel", image.jpeg_encode(img, 90)?)?
+        let pages = load_pages("pixel", .None)?
+        assert pages[0] == GrayImage { width: 1, height: 1, data: [0] }
+    }
+}

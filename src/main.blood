@@ -1,0 +1,33 @@
+/// Entry point of the `bp730i` program.
+namespace bp730i
+
+/// Makes the standard streams blocking and answers the flags they had. A parent program can hand
+/// over a non-blocking pipe, and a large job would then end at the first full buffer.
+priv fn block_standard_streams() -> [i32; 3] needs { std.os.Libc } {
+    let before = [0i32, 0, 0]
+    for fd in 0i32..3 {
+        let flags = std.os.Libc.fcntl(fd, std.os.F_GETFL, 0) ?? 0
+        before[fd.to_u64()] = flags
+        if (flags & std.os.O_NONBLOCK) != 0 { let _ = std.os.Libc.fcntl(fd, std.os.F_SETFL, flags & ~std.os.O_NONBLOCK) ?? -1 }
+    }
+    before
+}
+
+/// The parent shares these flags, so it gets them back as they were.
+priv fn restore_standard_streams(before: [i32; 3]) needs { std.os.Libc } {
+    for fd in 0i32..3 {
+        let flags = before[fd.to_u64()]
+        if (flags & std.os.O_NONBLOCK) != 0 { let _ = std.os.Libc.fcntl(fd, std.os.F_SETFL, flags) ?? -1 }
+    }
+}
+
+pub fn main() -> u8 needs { CommandServices, std.sys.Env } {
+    // A reader that has gone away must not end the program: a job that was sent would look failed.
+    std.sys.Process.ignore_sigpipe()
+    provide { Pdfium, std.os.Libc } {
+        let before = block_standard_streams()
+        let status = run_cli(std.os.args())
+        restore_standard_streams(before)
+        status
+    }
+}

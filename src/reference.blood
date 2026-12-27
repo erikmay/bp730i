@@ -1,0 +1,246 @@
+/// EZPL command reference table and Markdown table generator for README.md.
+namespace bp730i
+
+/// Whether a command has been verified on real BP730i hardware.
+@derive(Copy, Eq, Show)
+pub enum HardwareStatus { Verified, Unverified }
+
+/// One documented EZPL command used by bp730i.
+@derive(Eq, Show)
+pub struct CommandRef {
+    pub token: str,
+    pub syntax: str,
+    pub used_for: str,
+    pub source: str,
+    pub hardware: HardwareStatus,
+}
+
+/// Full list of EZPL commands used by bp730i, with their sources and hardware verification status.
+pub const COMMANDS: [CommandRef; 29] = [
+    CommandRef {
+        token: "^AD",
+        syntax: "^AD",
+        used_for: "--method dt",
+        source: "GDX-PM FUN_18000c280; GL Setup.cs:396; EZPL m.19",
+        hardware: .Unverified,
+    },
+    CommandRef {
+        token: "^AT",
+        syntax: "^AT",
+        used_for: "--method tt",
+        source: "GDX-PM FUN_18000c280; GL Setup.cs:396",
+        hardware: .Unverified,
+    },
+    CommandRef {
+        token: "^O",
+        syntax: "^On, n=0 none, 1 peel, 2 applicator",
+        used_for: "--mode (peel = 1, else 0)",
+        source: "GDX-PM FUN_18000b1b0; GL Setup.cs:412; EZPL m.26",
+        hardware: .Unverified,
+    },
+    CommandRef {
+        token: "^D",
+        syntax: "^Dn, n=0 off, n=cut every n labels",
+        used_for: "--mode cut --cut-every n",
+        source: "GDX-PM FUN_18000b1b0; GL Setup.cs:419; EZPL m.22",
+        hardware: .Unverified,
+    },
+    CommandRef {
+        token: "^Db",
+        syntax: "^Db",
+        used_for: "--mode batch-cut (one cut at job end)",
+        source: "GL Setup.cs:415 (not in Windows driver or manual)",
+        hardware: .Unverified,
+    },
+    CommandRef {
+        token: "^S",
+        syntax: "^Sn, n=2..5 ips",
+        used_for: "--speed",
+        source: "GDX-PM FUN_18000b1b0, FUN_180009620; .d Model.d:5420; EZPL m.30",
+        hardware: .Verified,
+    },
+    CommandRef {
+        token: "^H",
+        syntax: "^Hn, n=0..19",
+        used_for: "--darkness",
+        source: "GDX-PM FUN_18000c2f0 case 5; GL PrinterModel.xml BP730i; EZPL m.24",
+        hardware: .Verified,
+    },
+    CommandRef {
+        token: "^G",
+        syntax: "^Gn, n=0 reflective, 1 see-through, 2 auto",
+        used_for: "--sensor",
+        source: "GDX-CM FUN_180003bb0; GL PrinterSetup.cs:6124; EZPL m.24 (manual contradicts itself on 0/1)",
+        hardware: .Unverified,
+    },
+    CommandRef {
+        token: "^R",
+        syntax: "^Rn, n=0..399 dots",
+        used_for: "--home-x (left margin)",
+        source: "GL Setup.cs:403; EZPL m.30 (not emitted by Windows driver)",
+        hardware: .Verified,
+    },
+    CommandRef {
+        token: "^C",
+        syntax: "^C1",
+        used_for: "always 1 (copies via ^P)",
+        source: "GDX-PM FUN_18000b1b0 type 4",
+        hardware: .Verified,
+    },
+    CommandRef {
+        token: "^P",
+        syntax: "^Pn, n=1..9999",
+        used_for: "--copies (per page)",
+        source: "GDX-PM FUN_18000bab0; .d Method.d Copies.Limit",
+        hardware: .Verified,
+    },
+    CommandRef {
+        token: "^Q",
+        syntax: "^Qlen,gap (mm, 1 decimal), e.g. ^Q150.0,2.0",
+        used_for: "--size L, --gap",
+        source: "GDX-PM FUN_18000bd50; GL Setup.cs:370; EZPL m.28",
+        hardware: .Verified,
+    },
+    CommandRef {
+        token: "^Q",
+        syntax: "^Qlen,mark,offset+/- | ^Qlen,0,feed (mm, 1 decimal)",
+        used_for: "--mark / --continuous",
+        source: "GDX-PM FUN_18000bd50; GL Setup.cs:370; EZPL m.28",
+        hardware: .Unverified,
+    },
+    CommandRef {
+        token: "^W",
+        syntax: "^Wn (whole mm)",
+        used_for: "--size W",
+        source: "GDX-PM FUN_18000b570 type 10; GL Setup.cs:383; EZPL m.31",
+        hardware: .Verified,
+    },
+    CommandRef {
+        token: "~Q",
+        syntax: "~Q+n / ~Q-n, dots -100..100",
+        used_for: "--home-y",
+        source: "GDX-PM FUN_18000c780; GL Setup.cs:406; EZPL m.79",
+        hardware: .Verified,
+    },
+    CommandRef {
+        token: "^E",
+        syntax: "^En (mm, 1 decimal)",
+        used_for: "--stop",
+        source: "GDX-PM FUN_18000c2f0 case 3; GL Setup.cs:422; EZPL m.23",
+        hardware: .Unverified,
+    },
+    CommandRef {
+        token: "^L",
+        syntax: "^L",
+        used_for: "begin label",
+        source: "GDX-PM FUN_18000bc50; EZPL m.25",
+        hardware: .Verified,
+    },
+    CommandRef {
+        token: "^L",
+        syntax: "^L[M][I]",
+        used_for: "--mirror, --inverse",
+        source: "GDX-PM FUN_18000bc50; .d Features.d [Godex_PlusSeries]; EZPL m.25",
+        hardware: .Verified,
+    },
+    CommandRef {
+        token: "Q",
+        syntax: "Qx,y,bytesPerRow,rows<CR> + raw rows, 1 = black, MSB left",
+        used_for: "every image",
+        source: "GDX-PM FUN_180006900; GL PrintJob.cs:2169 (LF instead of CR); EZPL m.114",
+        hardware: .Verified,
+    },
+    CommandRef {
+        token: "E",
+        syntax: "E",
+        used_for: "end label, print",
+        source: "GDX-PM FUN_18000bb80; GL QLabel.cs:4409",
+        hardware: .Verified,
+    },
+    CommandRef {
+        token: "~S,SENSOR",
+        syntax: "~S,SENSOR",
+        used_for: "calibrate",
+        source: "GDX-CM FUN_180002810; GL SvgArtiste.cs:5513; EZPL m.82",
+        hardware: .Verified,
+    },
+    CommandRef {
+        token: "~S,FEED",
+        syntax: "~S,FEED",
+        used_for: "feed",
+        source: "EZPL m.84 only",
+        hardware: .Verified,
+    },
+    CommandRef {
+        token: "~Z",
+        syntax: "~Z",
+        used_for: "reset (printer restarts)",
+        source: "GL SvgArtiste.cs:5388 'reset printer'; EZPL m.87",
+        hardware: .Verified,
+    },
+    CommandRef {
+        token: "~S,CANCEL",
+        syntax: "~S,CANCEL",
+        used_for: "cancel",
+        source: "GL SvgArtiste.cs:10275; EZPL m.84",
+        hardware: .Unverified,
+    },
+    CommandRef {
+        token: "~V",
+        syntax: "~V",
+        used_for: "self-test (prints the configuration label)",
+        source: "GDX-CM FUN_180002810; GL SvgArtiste.cs:5404; EZPL m.85",
+        hardware: .Verified,
+    },
+    CommandRef {
+        token: "^XSET,IMMEDIATE",
+        syntax: "^XSET,IMMEDIATE,1",
+        used_for: "sent before status",
+        source: "GDX-CM FUN_180001430; EZPL m.44",
+        hardware: .Unverified,
+    },
+    CommandRef {
+        token: "~S,STATUS",
+        syntax: "~S,STATUS -> aa,nnnnn",
+        used_for: "status (TCP)",
+        source: "GDX-CM FUN_1800010a0 / FUN_1800010c0; EZPL m.84",
+        hardware: .Unverified,
+    },
+    CommandRef {
+        token: "^XGET,CONFIG",
+        syntax: "^XGET,CONFIG",
+        used_for: "config (TCP)",
+        source: "GL SvgArtiste.cs:8457; EZPL m.31",
+        hardware: .Unverified,
+    },
+    CommandRef {
+        token: "~B",
+        syntax: "~B",
+        used_for: "version (TCP)",
+        source: "GL TestInterface.cs:178; EZPL m.70",
+        hardware: .Unverified,
+    },
+]
+
+priv fn ref_escape_cell(s: str) -> str {
+    s.replace("|", "\\|")
+}
+
+/// Returns the Markdown command reference table.
+pub fn command_table() -> str {
+    let rows: Vec<str> = [
+        "| Syntax | Used for | Source | Hardware |",
+        "|---|---|---|---|",
+    ]
+    for c in COMMANDS {
+        let syntax = ref_escape_cell(c.syntax)
+        let used = ref_escape_cell(c.used_for)
+        let source = ref_escape_cell(c.source)
+        let hw = match c.hardware {
+            .Verified => "verified",
+            .Unverified => "**unverified**",
+        }
+        rows.push("| `$syntax` | $used | $source | $hw |")
+    }
+    std.text.join(rows, "\n")
+}

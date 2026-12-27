@@ -1,0 +1,76 @@
+/// Tests for units, constants, and ECMA-262 Math.round semantics.
+namespace bp730i
+
+test "unit constants match reference-ts" {
+    assert DPI == 300
+    assert DOTS_PER_MM == 300.0 / 25.4
+    assert MAX_PRINT_WIDTH_DOTS == 1248
+    assert (105.7 * DOTS_PER_MM).floor().to_u64() == MAX_PRINT_WIDTH_DOTS
+}
+
+test "js_round matches Math.round ties towards +infinity and signed zero" {
+    // Positive halves round up
+    assert js_round(0.5) == 1.0
+    assert js_round(1.5) == 2.0
+    assert js_round(2.5) == 3.0
+    assert js_round(50.5) == 51.0
+
+    // Negative halves round towards +infinity (not away from zero)
+    assert js_round(-1.5) == -1.0
+    assert js_round(-2.5) == -2.0
+    assert js_round(-1.5000000000000002) == -2.0
+    assert js_round(-1.4999999999999998) == -1.0
+    assert js_round(-0.5000000000000001) == -1.0
+
+    let neg_zero: f64 = -0.0
+    let pos_zero: f64 = 0.0
+
+    // [-0.5, -0.0] keeps negative zero sign bit
+    assert js_round(-0.5).to_bits() == neg_zero.to_bits()
+    assert js_round(-0.1).to_bits() == neg_zero.to_bits()
+    assert js_round(-0.0).to_bits() == neg_zero.to_bits()
+
+    // [+0.0, 0.5) keeps positive zero sign bit, including largest f64 < 0.5
+    assert js_round(0.0).to_bits() == pos_zero.to_bits()
+    assert js_round(0.49999999999999994).to_bits() == pos_zero.to_bits()
+
+    // Large exact integers at 2^52 + 1 must not lose precision to +0.5
+    let big = 4503599627370497.0
+    assert js_round(big) == big
+    assert js_round(-big) == -big
+
+    // Non-finite values pass through
+    assert js_round(0.0 / 0.0).is_nan()
+    assert js_round(1.0 / 0.0) == 1.0 / 0.0
+    assert js_round(-1.0 / 0.0) == -1.0 / 0.0
+}
+
+test "mm_to_dots and dots_to_mm match reference-ts oracle" {
+    assert mm_to_dots(0.0) == 0
+    assert mm_to_dots(-0.0) == 0
+    assert mm_to_dots(1.0) == 12
+    assert mm_to_dots(2.0) == 24
+    assert mm_to_dots(25.4) == 300
+    assert mm_to_dots(-25.4) == -300
+    assert mm_to_dots(100.0) == 1181
+    assert mm_to_dots(150.0) == 1772
+    assert mm_to_dots(105.7) == 1248
+    assert mm_to_dots(-0.5) == -6
+    assert mm_to_dots(-0.01) == 0
+
+    // Half-dot boundaries around +-0.5 and +-1.5 dots
+    assert mm_to_dots(-0.5 / DOTS_PER_MM) == 0
+    assert mm_to_dots(-0.5001 / DOTS_PER_MM) == -1
+    assert mm_to_dots(-1.5 / DOTS_PER_MM) == -1
+    assert mm_to_dots(1.5 / DOTS_PER_MM) == 2
+    assert mm_to_dots(0.042333333333333334) == 1
+    assert mm_to_dots(0.04233333333333333) == 0
+    assert mm_to_dots(-0.042333333333333334) == 0
+    assert mm_to_dots(-0.04233333333333334) == -1
+
+    assert dots_to_mm(0.0) == 0.0
+    assert dots_to_mm(300.0) == 25.4
+    assert dots_to_mm(399.0) == 33.782
+    assert dots_to_mm(1248.0) == 105.664
+    assert dots_to_mm(-100.0) == -dots_to_mm(100.0)
+}
