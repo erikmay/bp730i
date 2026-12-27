@@ -1,3 +1,8 @@
+import { spawn } from "node:child_process";
+import { writeFile } from "node:fs/promises";
+import { createConnection } from "node:net";
+import { setTimeout as sleep } from "node:timers/promises";
+
 export type Transport =
   | { readonly kind: "cups"; readonly queue: string }
   | { readonly kind: "tcp"; readonly host: string; readonly port: number }
@@ -20,24 +25,54 @@ export function describe(t: Transport): string {
   }
 }
 
+function runCommand(
+  command: string,
+  args: string[],
+  input?: Uint8Array,
+): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, {
+      stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+    });
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    child.stdout?.on("data", (chunk: Buffer) => stdoutChunks.push(chunk));
+    child.stderr?.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
+    child.on("error", reject);
+    child.on("close", (code, signal) => {
+      resolve({
+        exitCode: code ?? (signal ? 1 : 0),
+        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+        stderr: Buffer.concat(stderrChunks).toString("utf8"),
+      });
+    });
+    if (input !== undefined && child.stdin) {
+      child.stdin.on("error", () => undefined);
+      child.stdin.end(input);
+    }
+  });
+}
+
+function writeStdout(data: Uint8Array): Promise<void> {
+  return new Promise((resolve, reject) => {
+    process.stdout.write(data, (err) => (err ? reject(err) : resolve()));
+  });
+}
+
 export async function send(t: Transport, data: Uint8Array, title = "bp730i"): Promise<void> {
   switch (t.kind) {
     case "cups": {
-      const proc = Bun.spawn(["lp", "-d", t.queue, "-o", "raw", "-t", title], {
-        stdin: data,
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      const [err, code] = await Promise.all([new Response(proc.stderr).text(), proc.exited]);
-      if (code !== 0) throw new Error(`lp failed (${code}): ${err.trim()}. Run "bp730i setup" to create the queue.`);
+      const { exitCode, stderr } = await runCommand("lp", ["-d", t.queue, "-o", "raw", "-t", title], data);
+      if (exitCode !== 0)
+        throw new Error(`lp failed (${exitCode}): ${stderr.trim()}. Run "bp730i setup" to create the queue.`);
       return;
     }
     case "tcp":
       await exchange(t, data, 0);
       return;
     case "file":
-      if (t.path === "-") await Bun.write(Bun.stdout, data);
-      else await Bun.write(t.path, data);
+      if (t.path === "-") await writeStdout(data);
+      else await writeFile(t.path, data);
       return;
   }
 }
@@ -56,56 +91,116 @@ export async function exchange(
   const { promise: closed, resolve: onClose } = Promise.withResolvers<void>();
   let failure: Error | undefined;
   let isClosed = false;
-  let drained: (() => void) | undefined;
   let lastData = Date.now();
-  const socket = await Bun.connect({
-    hostname: t.host,
-    port: t.port,
-    socket: {
-      data(_s, chunk) {
-        chunks.push(new Uint8Array(chunk));
-        lastData = Date.now();
-      },
-      drain: () => drained?.(),
-      close: () => {
-        isClosed = true;
-        drained?.();
-        onClose();
-      },
-      error: (_s, e) => {
-        failure = e;
-      },
-    },
+  const connectTimeoutMs = Math.max(100, Math.min(totalMs, 10_000));
+
+  const socket = await new Promise<ReturnType<typeof createConnection>>((resolve, reject) => {
+    const conn = createConnection({ host: t.host, port: t.port });
+    const timer = setTimeout(() => {
+      conn.destroy();
+      reject(new Error(`${t.host}:${t.port} connection timed out after ${connectTimeoutMs} ms`));
+    }, connectTimeoutMs);
+    const cleanup = () => {
+      clearTimeout(timer);
+      conn.removeListener("connect", onConnect);
+      conn.removeListener("error", onConnectError);
+    };
+    const onConnectError = (err: Error) => {
+      cleanup();
+      reject(err);
+    };
+    const onConnect = () => {
+      cleanup();
+      resolve(conn);
+    };
+    conn.once("error", onConnectError);
+    conn.once("connect", onConnect);
   });
-  const deadline = Date.now() + Math.max(totalMs, 30_000 + data.length / 10);
-  let offset = 0;
-  while (offset < data.length) {
-    if (isClosed || failure)
-      throw new Error(`${t.host}:${t.port} closed the connection after ${offset} of ${data.length} bytes`, {
-        cause: failure,
+
+  socket.on("data", (chunk: Buffer) => {
+    chunks.push(new Uint8Array(chunk));
+    lastData = Date.now();
+  });
+  socket.on("close", () => {
+    isClosed = true;
+    onClose();
+  });
+  socket.on("error", (e: Error) => {
+    failure = e;
+  });
+
+  try {
+    const writeTimeoutMs = Math.max(totalMs, 30_000 + data.length / 10);
+    if (data.length > 0) {
+      await new Promise<void>((resolve, reject) => {
+        if (failure || isClosed) {
+          reject(
+            new Error(`${t.host}:${t.port} closed the connection before sending ${data.length} bytes`, {
+              cause: failure,
+            }),
+          );
+          return;
+        }
+        const timer = setTimeout(() => {
+          cleanup();
+          reject(new Error(`${t.host}:${t.port} did not accept data in time (${data.length} bytes)`));
+        }, writeTimeoutMs);
+        const onWriteError = (err: Error) => {
+          cleanup();
+          reject(
+            new Error(`${t.host}:${t.port} closed the connection while sending ${data.length} bytes`, { cause: err }),
+          );
+        };
+        const onPrematureClose = () => {
+          cleanup();
+          reject(
+            new Error(`${t.host}:${t.port} closed the connection while sending ${data.length} bytes`, {
+              cause: failure,
+            }),
+          );
+        };
+        const cleanup = () => {
+          clearTimeout(timer);
+          socket.removeListener("error", onWriteError);
+          socket.removeListener("close", onPrematureClose);
+        };
+        socket.once("error", onWriteError);
+        socket.once("close", onPrematureClose);
+        socket.write(data, (err) => {
+          cleanup();
+          if (err) {
+            reject(new Error(`${t.host}:${t.port} failed while sending ${data.length} bytes`, { cause: err }));
+          } else if (failure) {
+            reject(new Error(`${t.host}:${t.port} failed while sending ${data.length} bytes`, { cause: failure }));
+          } else {
+            resolve();
+          }
+        });
       });
-    if (Date.now() > deadline)
-      throw new Error(`${t.host}:${t.port} did not accept data in time (${offset} of ${data.length} bytes)`);
-    const n = socket.write(data.subarray(offset));
-    if (n > 0) offset += n;
-    else
-      await Promise.race([
-        new Promise<void>((r) => {
-          drained = r;
-        }),
-        Bun.sleep(1000),
-      ]);
+    }
+
+    if (quietMs > 0) {
+      const start = Date.now();
+      lastData = start;
+      // oxlint-disable-next-line no-unmodified-loop-condition -- socket event listeners update isClosed and failure during sleep
+      while (!isClosed && !failure && Date.now() - start < totalMs && Date.now() - lastData < quietMs) {
+        await sleep(20);
+      }
+    }
+
+    if (!isClosed) {
+      socket.end();
+      await Promise.race([closed, sleep(1000)]);
+    }
+    if (failure) {
+      throw new Error(`${t.host}:${t.port} connection error`, { cause: failure });
+    }
+    if (!isClosed) socket.destroy();
+    return new Uint8Array(Buffer.concat(chunks));
+  } catch (err) {
+    socket.destroy();
+    throw err;
   }
-  socket.flush();
-  if (quietMs > 0) {
-    const start = Date.now();
-    lastData = start;
-    // oxlint-disable-next-line no-unmodified-loop-condition -- the socket close callback sets isClosed during the sleep
-    while (!isClosed && Date.now() - start < totalMs && Date.now() - lastData < quietMs) await Bun.sleep(20);
-  }
-  socket.end();
-  await Promise.race([closed, Bun.sleep(1000)]);
-  return new Uint8Array(Bun.concatArrayBuffers(chunks));
 }
 
 export interface QueueSetup {
@@ -126,10 +221,9 @@ export async function queueSetupCommands(setup: QueueSetup): Promise<string[][]>
 }
 
 async function findUsbUri(): Promise<string> {
-  const proc = Bun.spawn(["lpinfo", "-v"], { stdout: "pipe", stderr: "pipe" });
-  const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
-  if (code !== 0) throw new Error("lpinfo -v failed. Pass the device URI with --uri.");
-  const uri = out
+  const { exitCode, stdout } = await runCommand("lpinfo", ["-v"]);
+  if (exitCode !== 0) throw new Error("lpinfo -v failed. Pass the device URI with --uri.");
+  const uri = stdout
     .split("\n")
     .map((l) => l.trim().split(/\s+/)[1] ?? "")
     .find((u) => u.startsWith("usb:") && /BP730/i.test(u));

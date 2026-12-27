@@ -1,12 +1,28 @@
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, globSync } from "node:fs";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
-import { $ } from "bun";
-
-const args = Bun.argv.slice(2);
+const args = process.argv.slice(2);
 const root = args.find((a) => !a.startsWith("--")) ?? join(homedir(), "re-bp730i");
 const withGhidra = args.includes("--ghidra");
 const withIlspy = args.includes("--ilspy");
+
+function run(command: string, commandArgs: string[], options: { cwd?: string; quiet?: boolean } = {}): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, commandArgs, {
+      cwd: options.cwd,
+      stdio: options.quiet ? "ignore" : "inherit",
+    });
+    child.on("error", reject);
+    child.on("close", (code, signal) => {
+      if (code === 0) resolve();
+      else reject(new Error(`Command failed (${code ?? signal}): ${command} ${commandArgs.join(" ")}`));
+    });
+  });
+}
 
 const DOWNLOADS = [
   {
@@ -47,14 +63,16 @@ const DOWNLOADS = [
 
 async function fetchChecked(d: (typeof DOWNLOADS)[number]): Promise<string> {
   const path = join(root, d.dir, new URL(d.url).pathname.split("/").pop()!);
-  const file = Bun.file(path);
-  if (!(await file.exists())) {
+  if (!existsSync(path)) {
     console.log(`download ${d.url}`);
     const res = await fetch(d.url);
     if (!res.ok) throw new Error(`${d.url}: HTTP ${res.status}`);
-    await Bun.write(path, res);
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, Buffer.from(await res.arrayBuffer()));
   }
-  const hash = new Bun.CryptoHasher("sha256").update(await Bun.file(path).arrayBuffer()).digest("hex");
+  const hash = createHash("sha256")
+    .update(await readFile(path))
+    .digest("hex");
   if (hash !== d.sha256) throw new Error(`${path}: SHA-256 ${hash}, expected ${d.sha256}`);
   return path;
 }
@@ -62,19 +80,20 @@ async function fetchChecked(d: (typeof DOWNLOADS)[number]): Promise<string> {
 const [driverExe, golabelZip] = await Promise.all(DOWNLOADS.map(fetchChecked));
 const drv = join(root, "drv");
 
-await $`7z x -y -o${join(drv, "exe")} ${driverExe}`.quiet();
-for (const cab of await Array.fromAsync(new Bun.Glob("x64/*.cab").scan(join(drv, "exe")))) {
+await run("7z", ["x", "-y", `-o${join(drv, "exe")}`, driverExe!], { quiet: true });
+for (const cab of globSync("x64/*.cab", { cwd: join(drv, "exe") })) {
   const name = cab.slice(4, -4);
-  await $`cabextract -q -d ${join(drv, "cab", name)} ${join(drv, "exe", cab)}`;
+  await run("cabextract", ["-q", "-d", join(drv, "cab", name), join(drv, "exe", cab)]);
 }
-for (const ddz of await Array.fromAsync(new Bun.Glob("**/*.ddz").scan(join(drv, "exe")))) {
+for (const ddz of globSync("**/*.ddz", { cwd: join(drv, "exe") })) {
   const name = basename(ddz, ".ddz");
-  await $`7z x -y -o${join(drv, "ddz", name)} ${join(drv, "exe", ddz)}`.quiet();
+  await run("7z", ["x", "-y", `-o${join(drv, "ddz", name)}`, join(drv, "exe", ddz)], { quiet: true });
 }
 
 const gl = join(root, "golabel");
-await $`7z x -y -o${join(gl, "zip")} ${golabelZip!}`.quiet();
-await $`mkdir -p ${join(gl, "msi")} && cd ${join(gl, "msi")} && msiextract ../zip/Setup.msi`.quiet();
+await run("7z", ["x", "-y", `-o${join(gl, "zip")}`, golabelZip!], { quiet: true });
+await mkdir(join(gl, "msi"), { recursive: true });
+await run("msiextract", ["../zip/Setup.msi"], { cwd: join(gl, "msi"), quiet: true });
 console.log(`Unpacked to ${drv} and ${gl}`);
 
 if (withIlspy) {
@@ -88,14 +107,16 @@ if (withIlspy) {
     "LibBLE.dll",
   ]) {
     console.log(`decompile ${assembly}`);
-    await $`${ilspy} -p -o ${join(gl, "decomp", assembly.replace(/\.\w+$/, ""))} ${join(gl, "msi", assembly)}`.quiet();
+    await run(ilspy, ["-p", "-o", join(gl, "decomp", assembly.replace(/\.\w+$/, "")), join(gl, "msi", assembly)], {
+      quiet: true,
+    });
   }
 }
 
 if (withGhidra) {
   const ghidra = process.env.GHIDRA_HOME;
   if (!ghidra) throw new Error("Set GHIDRA_HOME to the unpacked Ghidra directory.");
-  const scripts = join(import.meta.dir, "ghidra");
+  const scripts = join(import.meta.dirname, "ghidra");
   const modules = [
     "xg#gdx_2023.4.1.0/Seagull_PrintModule_GDX.dll",
     "xg#gdx_2023.4.1.0/Seagull_ConfigModule_GDX.dll",
@@ -104,8 +125,24 @@ if (withGhidra) {
   ];
   for (const m of modules) {
     const out = join(root, "work", "decomp", `${m.split("/")[1]!.replace(".dll", "")}.c`);
-    await $`mkdir -p ${join(root, "work", "decomp")} ${join(root, "work", "ghidra_proj")}`;
+    await mkdir(join(root, "work", "decomp"), { recursive: true });
+    await mkdir(join(root, "work", "ghidra_proj"), { recursive: true });
     console.log(`decompile ${m}`);
-    await $`${join(ghidra, "support", "analyzeHeadless")} ${join(root, "work", "ghidra_proj")} bp730i -import ${join(drv, "cab", m)} -overwrite -scriptPath ${scripts} -postScript DecompAll.java ${out}`.quiet();
+    await run(
+      join(ghidra, "support", "analyzeHeadless"),
+      [
+        join(root, "work", "ghidra_proj"),
+        "bp730i",
+        "-import",
+        join(drv, "cab", m),
+        "-overwrite",
+        "-scriptPath",
+        scripts,
+        "-postScript",
+        "DecompAll.java",
+        out,
+      ],
+      { quiet: true },
+    );
   }
 }

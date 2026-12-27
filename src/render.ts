@@ -1,6 +1,8 @@
+import { existsSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+
 import { init, type WrappedPdfiumModule } from "@embedpdf/pdfium";
-// The PDFium build (Chrome's PDF engine) as WebAssembly. A file import keeps the path valid in a compiled binary.
-import pdfiumWasm from "@embedpdf/pdfium/pdfium.wasm" with { type: "file" };
 import jpeg from "jpeg-js";
 import { PNG } from "pngjs";
 
@@ -25,9 +27,9 @@ export function parsePageRange(spec: string): PageRange {
 
 /** Loads a PDF, PNG or JPEG file as one grayscale image per page. PDFs render at the printer resolution. */
 export async function loadPages(path: string, pages?: PageRange): Promise<GrayImage[]> {
-  const file = Bun.file(path);
-  if (!(await file.exists())) throw new Error(`File not found: ${path}`);
-  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (!existsSync(path)) throw new Error(`File not found: ${path}`);
+  const buffer = await readFile(path);
+  const bytes = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
   const kind = sniff(bytes);
   if (kind === "pdf") return renderPdf(bytes, pages);
   if (pages && (pages.first !== 1 || (pages.last ?? 1) !== 1)) throw new Error("Page ranges apply only to PDF input.");
@@ -74,7 +76,11 @@ let pdfium: Promise<WrappedPdfiumModule> | undefined;
 
 function loadPdfium(): Promise<WrappedPdfiumModule> {
   pdfium ??= (async () => {
-    const module = await init({ wasmBinary: await Bun.file(pdfiumWasm).arrayBuffer() });
+    const wasmPath = fileURLToPath(import.meta.resolve("@embedpdf/pdfium/pdfium.wasm"));
+    const wasmBytes = await readFile(wasmPath);
+    const module = await init({
+      wasmBinary: wasmBytes.buffer.slice(wasmBytes.byteOffset, wasmBytes.byteOffset + wasmBytes.byteLength),
+    });
     module.PDFiumExt_Init();
     return module;
   })();

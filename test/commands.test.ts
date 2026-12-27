@@ -1,4 +1,5 @@
-import { describe, expect, test } from "bun:test";
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
 
 import { CONTROLS, decodeGraphics, encodeJob, encodeSettings, type PrintSettings, QUERIES } from "../src/index.ts";
 import type { Bitmap } from "../src/raster.ts";
@@ -28,9 +29,9 @@ describe("EZPL job", () => {
     };
     const out = latin1(encodeJob({ settings, pages: [blank(1181, 1772)], copies: 1 }));
     const header = "^AD\r\n^O0\r\n^D0\r\n^S4\r\n^H10\r\n^C1\r\n^P1\r\n^Q150.0,2.0\r\n^W100\r\n^L\r\nQ0,0,148,1772\r";
-    expect(out.startsWith(header)).toBe(true);
-    expect(out.length).toBe(header.length + 148 * 1772 + "\r\nE\r\n".length);
-    expect(out.endsWith("\r\nE\r\n")).toBe(true);
+    assert.equal(out.startsWith(header), true);
+    assert.equal(out.length, header.length + 148 * 1772 + "\r\nE\r\n".length);
+    assert.equal(out.endsWith("\r\nE\r\n"), true);
   });
 
   test("encodes black mark, cutter interval and offsets", () => {
@@ -42,7 +43,7 @@ describe("EZPL job", () => {
       stopPositionMm: 28,
     };
     const out = latin1(encodeSettings(settings));
-    expect(out).toBe("^O0\r\n^D5\r\n^Q50.0,3.0,2.0-\r\n~Q-6\r\n^E28.0\r\n");
+    assert.equal(out, "^O0\r\n^D5\r\n^Q50.0,3.0,2.0-\r\n~Q-6\r\n^E28.0\r\n");
   });
 });
 
@@ -73,17 +74,17 @@ describe("EZPL output", () => {
     ].join("\r\n");
     const pieces = text.split(/[\r\n]+/).filter((l) => l !== "" && !/^\0+$/.test(l));
     const unknown = pieces.filter((p) => !tokens.some((t) => startsWithWholeToken(p, t)));
-    expect(unknown).toEqual([]);
+    assert.deepEqual(unknown, []);
   });
 
   test("sends no ^Q without a media type, so the stored gap stays", () => {
-    expect(latin1(encodeSettings({ widthMm: 100, lengthMm: 150 }))).toBe("^W100\r\n");
+    assert.equal(latin1(encodeSettings({ widthMm: 100, lengthMm: 150 })), "^W100\r\n");
   });
 
   test("decodes back to the same raster", () => {
     const page = blank(24, 3);
     page.data.set([0x80, 0x01, 0xff, 0x0f, 0xf0, 0x00, 0xaa, 0x55, 0x81]);
     const [decoded] = decodeGraphics(encodeJob({ settings: {}, pages: [page], copies: 1 }));
-    expect(decoded?.data).toEqual(page.data);
+    assert.deepEqual(decoded?.data, page.data);
   });
 });

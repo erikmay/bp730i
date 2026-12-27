@@ -1,5 +1,6 @@
-#!/usr/bin/env bun
-import { mkdir } from "node:fs/promises";
+#!/usr/bin/env node
+import { spawn } from "node:child_process";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { parseArgs } from "node:util";
 
@@ -258,11 +259,29 @@ async function deliver(t: Transport, data: Uint8Array, title: string): Promise<v
   if (!(t.kind === "file" && t.path === "-")) console.error(`Sent ${data.length} bytes to ${describe(t)}`);
 }
 
+async function readStdin(): Promise<Uint8Array> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : Buffer.from(chunk as Uint8Array));
+  }
+  return new Uint8Array(Buffer.concat(chunks));
+}
+
+function runInherited(cmd: string[]): Promise<number> {
+  const [executable, ...args] = cmd;
+  if (!executable) throw new Error("Empty command");
+  return new Promise((resolve, reject) => {
+    const child = spawn(executable, args, { stdio: "inherit" });
+    child.on("error", reject);
+    child.on("close", (code, signal) => resolve(code ?? (signal ? 1 : 0)));
+  });
+}
+
 async function writePreviews(dir: string, stem: string, bitmaps: readonly Bitmap[]) {
   await mkdir(dir, { recursive: true });
   for (const [i, bmp] of bitmaps.entries()) {
     const path = join(dir, `${stem}-${i + 1}.png`);
-    await Bun.write(path, bitmapToPng(bmp));
+    await writeFile(path, bitmapToPng(bmp));
     console.error(`Preview ${path} (${bmp.width}x${bmp.height} dots)`);
   }
 }
@@ -327,7 +346,7 @@ async function main(argv: string[]): Promise<void> {
     case "raw": {
       const file = args[0];
       if (!file) throw new UsageError("raw needs a file or -");
-      const data = file === "-" ? await new Response(Bun.stdin.stream()).bytes() : await Bun.file(file).bytes();
+      const data = file === "-" ? await readStdin() : new Uint8Array(await readFile(file));
       await deliver(transportFor(v, "raw.out"), data, "raw");
       return;
     }
@@ -340,8 +359,7 @@ async function main(argv: string[]): Promise<void> {
       for (const cmd of cmds) {
         console.error(`$ ${cmd.join(" ")}`);
         if (v["dry-run"]) continue;
-        const proc = Bun.spawn(cmd, { stdout: "inherit", stderr: "inherit" });
-        if ((await proc.exited) !== 0) throw new Error(`${cmd[0]} failed. Try again with sudo.`);
+        if ((await runInherited(cmd)) !== 0) throw new Error(`${cmd[0]} failed. Try again with sudo.`);
       }
       return;
     }
@@ -351,7 +369,7 @@ async function main(argv: string[]): Promise<void> {
 }
 
 try {
-  await main(Bun.argv.slice(2));
+  await main(process.argv.slice(2));
 } catch (e) {
   const message = e instanceof Error ? e.message : String(e);
   console.error(`bp730i: ${message}`);

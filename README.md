@@ -1,6 +1,6 @@
 # bp730i
 
-A Bun library and CLI that prints on the Labelident BP730i label printer from macOS without a vendor driver. The BP730i is a rebranded Godex RT730i (300 dpi, 105.7 mm print width). The tool renders PDF, PNG and JPEG files to 1-bit labels and sends them as EZPL through a raw CUPS queue (USB) or TCP port 9100.
+A Node.js library and CLI that prints on the Labelident BP730i label printer from macOS without a vendor driver. The BP730i is a rebranded Godex RT730i (300 dpi, 105.7 mm print width). The tool renders PDF, PNG and JPEG files to 1-bit labels and sends them as EZPL through a raw CUPS queue (USB) or TCP port 9100.
 
 Most commands come from the decompiled Windows driver (`Generic_BP_v2023.2.exe`, a Seagull Scientific driver) and from GoLabel II. A few come only from the Godex EZPL manual. The [command reference](#command-reference) names the source of each command and whether it worked on the real printer.
 
@@ -8,16 +8,16 @@ Most commands come from the decompiled Windows driver (`Generic_BP_v2023.2.exe`,
 
 ## Install
 
-You need macOS with the printer on USB and [Bun](https://bun.sh) (tested with 1.4.3). PDFs render with PDFium, the PDF engine of Chrome, as WebAssembly, so there is nothing else to install.
+You need macOS with the printer on USB, [Node.js](https://nodejs.org) (26.15.1+), and [pnpm](https://pnpm.io). PDFs render with PDFium, the PDF engine of Chrome, as WebAssembly, so there is nothing else to install.
 
 ```sh
 git clone https://github.com/erikmay/bp730i.git
 cd bp730i
-bun install
-bun link            # optional: puts `bp730i` on your PATH
+pnpm install
+chmod +x src/cli.ts && ln -sf "$PWD/src/cli.ts" ~/.local/bin/bp730i   # optional: puts `bp730i` on your PATH
 ```
 
-Without `bun link`, run the CLI as `bun src/cli.ts <command>`.
+Without a symlink on `PATH`, run the CLI as `pnpm run bp730i <command>` or `node src/cli.ts <command>`.
 
 ### Create the raw CUPS queue
 
@@ -126,6 +126,8 @@ Direct USB access without CUPS is not included. On macOS it needs libusb or IOKi
 
 ## Use the library
 
+The package exports TypeScript sources directly (`src/index.ts`), so import it from a local checkout or workspace link (Node.js does not strip types inside `node_modules`).
+
 ```ts
 import { DEFAULT_IMAGE_OPTIONS, encodeJob, renderLabels, send } from "bp730i";
 
@@ -151,8 +153,8 @@ await send({ kind: "cups", queue: "BP730i_RAW" }, job);
 Run this on the Mac with the printer connected and the 100 x 150 mm labels loaded:
 
 ```sh
-bun scripts/hardware-check.ts                         # over CUPS
-bun scripts/hardware-check.ts --host 192.168.1.50     # over TCP, adds the query steps
+node scripts/hardware-check.ts                         # over CUPS
+node scripts/hardware-check.ts --host 192.168.1.50     # over TCP, adds the query steps
 ```
 
 The script covers only the commands that are still unverified, in 3 steps (7 with `--host`), and uses a few labels. It first asks you to switch the printer off and on, so that its EZPL job is the first job after power-on (see [Language lock](#language-lock)). The first two steps store test values and print configuration labels that must show them. At the end, also after an error or Ctrl-C, the script restores this printer's values (`--stop 16 --sensor see-through`) and prints a configuration label to confirm them. It saves the answers after each step. Each step says what you should see, then asks `y`, `n` or `s` (skip) and an optional note. The answers go to `hardware-check-<time>.md`.
@@ -171,7 +173,7 @@ Results of the run on 2026-10-09 (USB, CUPS):
 
 Once, a job sent right after `--home-x 5 --home-y 5` stalled: CUPS kept sending, the printer showed Ready and took no data. The cause is not known. `bp730i reset` recovers the printer.
 
-For each step marked "as expected", set the command to verified in `src/reference.ts`, then run `bun run docs:commands` to update the table below.
+For each step marked "as expected", set the command to verified in `src/reference.ts`, then run `pnpm run docs:commands` to update the table below.
 
 ## Can plain commands replace the Windows driver?
 
@@ -233,12 +235,12 @@ These are the main findings. The details are in [docs/reverse-engineering](docs/
 - **The sources disagree on `^G`.** The EZPL manual gives `^G0`/`^G1` opposite meanings on two pages. The hardware check settles `^G1` through the configuration label.
 - **Neither the driver nor GoLabel handles the language lock.** No module sends a language switch, and no command brings a ZPL-locked printer back to EZPL. Only a power cycle does.
 
-To repeat the extraction, run `bun tools/re/fetch-and-unpack.ts [dir] [--ghidra] [--ilspy]`. It downloads the driver, GoLabel, the EZPL manual and the RT730i manual, checks their SHA-256 and unpacks them. With `--ghidra` it decompiles the four driver modules with Ghidra headless (`GHIDRA_HOME` must be set). With `--ilspy` it decompiles the GoLabel assemblies (`ILSPYCMD` or `ilspycmd` on the PATH). The Ghidra scripts and the helper scripts that the analysis used are in `tools/re/`.
+To repeat the extraction, run `node tools/re/fetch-and-unpack.ts [dir] [--ghidra] [--ilspy]`. It downloads the driver, GoLabel, the EZPL manual and the RT730i manual, checks their SHA-256 and unpacks them. With `--ghidra` it decompiles the four driver modules with Ghidra headless (`GHIDRA_HOME` must be set). With `--ilspy` it decompiles the GoLabel assemblies (`ILSPYCMD` or `ilspycmd` on the PATH). The Ghidra scripts and the helper scripts that the analysis used are in `tools/re/`.
 
 ## Develop
 
 ```sh
-bun run check        # tsc, oxlint, oxfmt check, README table check, tests
-bun run format       # oxfmt, then oxlint --fix
-bun scripts/make-sample-pdf.ts samples/sample-100x150.pdf   # synthetic 2-page test PDF
+pnpm run check       # tsc, oxlint, oxfmt check, README table check, tests
+pnpm run format      # oxfmt, then oxlint --fix
+node scripts/make-sample-pdf.ts samples/sample-100x150.pdf   # synthetic 2-page test PDF
 ```

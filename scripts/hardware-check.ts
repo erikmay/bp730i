@@ -1,13 +1,17 @@
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
+import { stdin as input, stdout as output } from "node:process";
+import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
 
 import { DEFAULT_QUEUE, DEFAULT_TCP_PORT, describeReply, exchange, QUERIES, type Query } from "../src/index.ts";
 
 const { values } = parseArgs({
-  args: Bun.argv.slice(2),
+  args: process.argv.slice(2),
   options: { queue: { type: "string" }, host: { type: "string" } },
 });
 const sample = "samples/sample-100x150.pdf";
-const cli = ["bun", "src/cli.ts"];
 const target = values.host ? ["--host", values.host] : ["--queue", values.queue ?? DEFAULT_QUEUE];
 
 interface Step {
@@ -17,9 +21,17 @@ interface Step {
   readonly expect: string;
 }
 
+function runInherited(command: string, args: string[]): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { stdio: "inherit" });
+    child.on("error", reject);
+    child.on("close", (code, signal) => resolve(code ?? (signal ? 1 : 0)));
+  });
+}
+
 async function bp(...args: string[]): Promise<void> {
-  const proc = Bun.spawn([...cli, ...args, ...target], { stdout: "inherit", stderr: "inherit" });
-  if ((await proc.exited) !== 0) throw new Error(`bp730i ${args.join(" ")} failed`);
+  const code = await runInherited(process.execPath, ["src/cli.ts", ...args, ...target]);
+  if (code !== 0) throw new Error(`bp730i ${args.join(" ")} failed`);
 }
 const print = (...args: string[]) => bp("print", sample, "--pages", "1", ...args);
 
@@ -83,7 +95,10 @@ if (values.host) {
     });
 }
 
-if (!(await Bun.file(sample).exists())) await Bun.$`bun scripts/make-sample-pdf.ts ${sample}`;
+if (!existsSync(sample)) {
+  const code = await runInherited(process.execPath, ["scripts/make-sample-pdf.ts", sample]);
+  if (code !== 0) throw new Error(`Failed to generate ${sample}`);
+}
 const reportPath = `hardware-check-${new Date().toISOString().replace(/[:.]/g, "-")}.md`;
 const report: string[] = [
   `# BP730i hardware check ${new Date().toISOString()}`,
@@ -93,11 +108,12 @@ const report: string[] = [
   "| Step | Proves | Result | Note |",
   "|---|---|---|---|",
 ];
+const rl = createInterface({ input, output });
 console.log(`The printer locks its command language at the first job after power-on.
 Switch the printer off and on now, so that this check sends the first job (EZPL).`);
-prompt("Press Enter when the display shows ready.");
+await rl.question("Press Enter when the display shows ready.");
 console.log("\nAnswer y (as expected), n (not as expected), s (skip). Add a note after a space: n shifted 2 mm\n");
-const saveReport = () => Bun.write(reportPath, `${report.join("\n")}\n`);
+const saveReport = () => writeFile(reportPath, `${report.join("\n")}\n`, "utf8");
 let restored = false;
 async function restore(): Promise<void> {
   if (restored) return;
@@ -108,6 +124,7 @@ async function restore(): Promise<void> {
   console.log("Check the configuration label: ^E16 and the sensor line 'See.'.");
 }
 process.on("SIGINT", async () => {
+  rl.close();
   await restore();
   process.exit(130);
 });
@@ -122,13 +139,14 @@ try {
       error = e instanceof Error ? e.message : String(e);
       console.log(`Error: ${error}`);
     }
-    const answer = (prompt("Result [y/n/s] + note:") ?? "s").trim();
+    const answer = (await rl.question("Result [y/n/s] + note: ")).trim() || "s";
     const [first = "s", ...note] = answer.split(" ");
     const result = { y: "as expected", n: "NOT as expected" }[first.toLowerCase()] ?? "skipped";
     report.push(`| ${step.id} | ${step.proves} | ${result} | ${[error, note.join(" ")].filter(Boolean).join("; ")} |`);
     await saveReport();
   }
 } finally {
+  rl.close();
   await saveReport();
   await restore();
 }

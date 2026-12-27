@@ -1,4 +1,7 @@
-const out = Bun.argv[2] ?? "samples/sample-100x150.pdf";
+import { mkdir, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
+
+const out = process.argv[2] ?? "samples/sample-100x150.pdf";
 const W = (100 / 25.4) * 72;
 const H = (150 / 25.4) * 72;
 
@@ -53,5 +56,6 @@ const xref = pdf.length;
 pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
 for (const o of offsets) pdf += `${String(o).padStart(10, "0")} 00000 n \n`;
 pdf += `trailer\n<< /Size ${objects.length + 1} /Root ${catalog} 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
-await Bun.write(out, pdf);
+await mkdir(dirname(out), { recursive: true });
+await writeFile(out, pdf, "utf8");
 console.log(`${out}: 2 pages, 100 x 150 mm`);

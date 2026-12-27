@@ -95,7 +95,7 @@ export function encodeJob(job: Job): Uint8Array {
     parts.push(page.data);
     parts.push(encodeText(`${CRLF}E${CRLF}`));
   }
-  return new Uint8Array(Bun.concatArrayBuffers(parts));
+  return new Uint8Array(Buffer.concat(parts));
 }
 
 /** Validates the settings and encodes them without a label. The printer stores them. */

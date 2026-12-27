@@ -13,13 +13,13 @@
     ".": "./src/index.ts"
   },
   "scripts": {
-    "bp730i": "bun src/cli.ts",
+    "bp730i": "node src/cli.ts",
     "typecheck": "tsc --noEmit",
     "lint": "oxlint --deny-warnings && oxfmt --check",
     "format": "oxfmt && oxlint --fix",
-    "test": "bun test",
-    "check": "bun run typecheck && bun run lint && bun scripts/gen-command-table.ts --check && bun test",
-    "docs:commands": "bun scripts/gen-command-table.ts"
+    "test": "node --test 'test/*.test.ts'",
+    "check": "pnpm run typecheck && pnpm run lint && node scripts/gen-command-table.ts --check && pnpm test",
+    "docs:commands": "node scripts/gen-command-table.ts"
   },
   "dependencies": {
     "@embedpdf/pdfium": "^2.15.1",
@@ -27,11 +27,15 @@
     "pngjs": "^7.0.0"
   },
   "devDependencies": {
-    "@types/bun": "latest",
     "@types/emscripten": "^1.41.6",
+    "@types/node": "^26.6.12",
     "@types/pngjs": "^6.0.5",
     "oxfmt": "^0.72.0",
     "oxlint": "^1.87.0",
     "typescript": "^7.0.2"
-  }
+  },
+  "engines": {
+    "node": ">=26.15.1"
+  },
+  "packageManager": "pnpm@12.29.0"
 }
